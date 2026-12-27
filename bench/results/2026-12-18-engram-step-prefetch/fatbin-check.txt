@@ -1,0 +1,45 @@
+Kernel image check, no GPU (2026-12-18 3:01 PM ET). cuobjdump from /usr/local/cuda-13/bin.
+
+git diff e3ae65b -- nvidia/src/kernels nvidia/build.rs nvidia/Cargo.toml Cargo.lock: 0 lines
+
+dsx.fatbin, default archs (sm_86 + sm_120), built in this worktree:
+  size 10435040  sha256 1bb483558b1bc7cdffd2b60d599709c9bab119390d6679c3708ee69a331df5f5
+dsx.fatbin of the e3ae65b freeze (read only):
+  size 10436344  sha256 a06da23cda4961fb8bdef1a41d28123db155bb4919558422035afb1a279792b9
+The two files hold different absolute source directories (nvcc -lineinfo), so their bytes cannot match:
+  this worktree: <worktree>/nvidia/src/kernels
+  freeze:        <freeze>/nvidia/src/kernels
+
+cuobjdump -sass (machine code of every kernel, both archs):
+  this worktree: 575907 lines  sha256 91468122805617eeddbf09ad5ef5f0194c89a2ba26da22843f809e68a60d67f7
+  freeze:        575907 lines  sha256 91468122805617eeddbf09ad5ef5f0194c89a2ba26da22843f809e68a60d67f7
+  diff: 0 lines
+cuobjdump -res-usage:
+  this worktree: sha256 d2c62f1e276b8cbf434c8e51c067f61e8e94e80f3ad37994805b2c86b4d7be65
+  freeze:        sha256 d2c62f1e276b8cbf434c8e51c067f61e8e94e80f3ad37994805b2c86b4d7be65
+  diff: 0 lines
+
+sm_86: 209 kernels, 199 with STACK:0 LOCAL:0 (same in the freeze)
+sm_120: 209 kernels, 187 with STACK:0 LOCAL:0 (same in the freeze)
+
+Engram kernels:
+  sm_86 engram_q8_t8: REG:55 STACK:0 SHARED:0 LOCAL:0
+  sm_86 engram_q8_t7: REG:53 STACK:0 SHARED:0 LOCAL:0
+  sm_86 engram_q8_t6: REG:56 STACK:0 SHARED:0 LOCAL:0
+  sm_86 engram_q8_t5: REG:55 STACK:0 SHARED:0 LOCAL:0
+  sm_86 engram_q8_t4: REG:64 STACK:0 SHARED:0 LOCAL:0
+  sm_86 engram_q8_t3: REG:64 STACK:0 SHARED:0 LOCAL:0
+  sm_86 engram_q8_t2: REG:63 STACK:0 SHARED:0 LOCAL:0
+  sm_86 engram_q8_t1: REG:55 STACK:0 SHARED:0 LOCAL:0
+  sm_86 engram_gate_t: REG:32 STACK:0 SHARED:128 LOCAL:0
+  sm_86 engram_gate: REG:20 STACK:0 SHARED:128 LOCAL:0
+  sm_120 engram_q8_t8: REG:55 STACK:0 SHARED:1024 LOCAL:0
+  sm_120 engram_q8_t7: REG:53 STACK:0 SHARED:1024 LOCAL:0
+  sm_120 engram_q8_t6: REG:51 STACK:0 SHARED:1024 LOCAL:0
+  sm_120 engram_q8_t5: REG:56 STACK:0 SHARED:1024 LOCAL:0
+  sm_120 engram_q8_t4: REG:64 STACK:0 SHARED:1024 LOCAL:0
+  sm_120 engram_q8_t3: REG:64 STACK:0 SHARED:1024 LOCAL:0
+  sm_120 engram_q8_t2: REG:64 STACK:0 SHARED:1024 LOCAL:0
+  sm_120 engram_q8_t1: REG:63 STACK:0 SHARED:1024 LOCAL:0
+  sm_120 engram_gate_t: REG:28 STACK:0 SHARED:1152 LOCAL:0
+  sm_120 engram_gate: REG:26 STACK:0 SHARED:1152 LOCAL:0

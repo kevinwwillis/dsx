@@ -84,7 +84,7 @@ __device__ __forceinline__ void tk_pick(const int *hist, int *pk, int r, bool fi
 }
 
 // One block's selection with E elements per thread; thread t holds elements [tE, tE+E) of the chunk (index order).
-template <int E>
+template <int E, bool PackedFinal = false>
 __device__ __forceinline__ void topk_body(const float *__restrict__ s, const uint8_t *__restrict__ mask,
                                           const uint2 *__restrict__ in, int n, int nb, int m, int k, int bs, int kcap,
                                           int in_mode, int out_mode, uint2 *__restrict__ out, int *__restrict__ pos,
@@ -97,7 +97,9 @@ __device__ __forceinline__ void topk_body(const float *__restrict__ s, const uin
 #pragma unroll
     for (int j = 0; j < E; j++) {
       uint2 p = e0 + j < m ? in[e0 + j] : make_uint2(0, TK_NONE);
-      key[j] = p.x, idx[j] = p.y;
+      // pf_topk always supplies a full chunk, including explicit -inf padding.
+      // Defer loading the original index until selection to save 16 live registers.
+      key[j] = p.x, idx[j] = PackedFinal ? e0 + j : p.y;
     }
   } else if (in_mode == 0) {
     float v[E];
@@ -200,7 +202,8 @@ __device__ __forceinline__ void topk_body(const float *__restrict__ s, const uin
     if (hi || (eq && q < rem)) {
       int slot = h + min(q, rem);
       if (out_mode == 0) out[(size_t)blockIdx.x * kcap + slot] = make_uint2(key[j], idx[j]);
-      else if (out_mode == 1) pos[slot] = key[j] > TK_KEY_NEGINF ? (int)idx[j] : -1;
+      else if (out_mode == 1) pos[slot] = key[j] > TK_KEY_NEGINF
+          ? (int)(PackedFinal ? in[e0 + j].y : idx[j]) : -1;
       else if (key[j] > TK_KEY_NEGINF) keep[idx[j]] = 1; // after topk_level's zeroing: ordered by the barriers
     }
     h += hi;

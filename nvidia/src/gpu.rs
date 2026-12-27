@@ -15,7 +15,32 @@ pub fn check(r: cu::CUresult, what: &str) -> Result<()> {
     let mut msg: *const std::ffi::c_char = std::ptr::null();
     unsafe { cu::cuGetErrorString(r, &mut msg) };
     let text = if msg.is_null() { format!("{r:?}") } else { unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned() };
+    if r == cu::CUresult::CUDA_ERROR_OUT_OF_MEMORY {
+        return Err(NoMemory(format!("{what}: {text}")).into());
+    }
     bail!("{what}: {text}")
+}
+
+/// The driver had no memory: another try may go well.
+#[derive(Debug)]
+struct NoMemory(String);
+
+impl std::fmt::Display for NoMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoMemory {}
+
+/// This error means lack of memory, whatever it says.
+pub fn for_no_memory(e: anyhow::Error) -> anyhow::Error {
+    NoMemory(format!("{e:#}")).into()
+}
+
+/// Is lack of memory behind this error?
+pub fn no_memory(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<NoMemory>())
 }
 
 const KERNEL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dsx.fatbin"));
@@ -111,14 +136,326 @@ pub struct Buf {
     pub ptr: u64,
     pub bytes: usize,
     ctx: cu::CUcontext,
+    /// memory ledger id (DSX_MEMLEDGER)
+    led: u64,
+}
+
+impl Buf {
+    // A terminal peer failure left this allocation potentially in use.
+    // Keep the ledger entry and device allocation until context teardown.
+    pub(crate) fn retain_after_fault(&mut self) {
+        self.ptr = 0;
+    }
 }
 
 impl Drop for Buf {
     fn drop(&mut self) {
         if self.ptr != 0 {
+            crate::memledger::remove(self.led);
             unsafe {
                 cu::cuCtxSetCurrent(self.ctx);
                 cu::cuMemFree_v2(self.ptr);
+            }
+        }
+    }
+}
+
+/// Device memory in one reserved address range, backed by physical memory in chunks that can be given back and taken
+/// again while running (CUDA virtual memory): addresses inside the range never change, so offsets from `ptr` stay
+/// valid while a chunk is unmapped. Used for the main GPU's expert store, so a conversation's KV state can take a
+/// chunk's memory only while the conversation exists.
+pub struct VmBuf {
+    pub ptr: u64,
+    /// reserved bytes (chunks x chunk)
+    pub bytes: usize,
+    pub chunk: usize,
+    handles: Vec<Option<cu::CUmemGenericAllocationHandle>>,
+    leds: Vec<u64>,
+    ctx: cu::CUcontext,
+    ordinal: i32,
+    dev: i32,
+}
+
+impl VmBuf {
+    fn prop(dev: i32) -> cu::CUmemAllocationProp {
+        let mut prop: cu::CUmemAllocationProp = unsafe { std::mem::zeroed() };
+        prop.type_ = cu::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type_ = cu::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = dev;
+        prop
+    }
+
+    /// Number of mapped (backed) chunks.
+    pub fn mapped(&self) -> usize {
+        self.handles.iter().filter(|h| h.is_some()).count()
+    }
+
+    pub fn is_mapped(&self, i: usize) -> bool {
+        self.handles.get(i).is_some_and(|h| h.is_some())
+    }
+
+    pub fn chunks(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// Back chunk `i` with physical memory.
+    pub fn map(&mut self, i: usize) -> Result<()> {
+        anyhow::ensure!(i < self.handles.len() && self.handles[i].is_none(), "chunk {i} is mapped or out of range");
+        unsafe {
+            cu::cuCtxSetCurrent(self.ctx);
+            let prop = Self::prop(self.dev);
+            let mut h: cu::CUmemGenericAllocationHandle = 0;
+            check(cu::cuMemCreate(&mut h, self.chunk, &prop, 0), "cuMemCreate")?;
+            let at = self.ptr + (i * self.chunk) as u64;
+            if let Err(e) = check(cu::cuMemMap(at, self.chunk, 0, h, 0), "cuMemMap") {
+                cu::cuMemRelease(h);
+                return Err(e);
+            }
+            let desc = cu::CUmemAccessDesc {
+                location: cu::CUmemLocation { type_: cu::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE, id: self.dev },
+                flags: cu::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+            };
+            if let Err(e) = check(cu::cuMemSetAccess(at, self.chunk, &desc, 1), "cuMemSetAccess") {
+                cu::cuMemUnmap(at, self.chunk);
+                cu::cuMemRelease(h);
+                return Err(e);
+            }
+            self.handles[i] = Some(h);
+        }
+        self.leds[i] = crate::memledger::add(crate::memledger::Dev::Gpu(self.ordinal), self.chunk, 0, 0);
+        Ok(())
+    }
+
+    /// Give chunk `i`'s physical memory back (nothing may use its addresses afterwards; synchronizes the device).
+    pub fn unmap(&mut self, i: usize) -> Result<()> {
+        anyhow::ensure!(self.is_mapped(i), "chunk {i} is not mapped");
+        unsafe {
+            cu::cuCtxSetCurrent(self.ctx);
+            // the chunk stays as it is when the wait fails
+            check(cu::cuCtxSynchronize(), "cuCtxSynchronize")?;
+            let h = self.handles[i].take().unwrap();
+            unmap_release(self.ptr + (i * self.chunk) as u64, self.chunk, h, self.leds[i], "expert store")
+        }
+    }
+}
+
+/// Unmap `bytes` at `at` and release their handle, also when the unmap fails (the memory then goes with its mapping, not
+/// with a handle nobody holds any more); the ledger keeps what is still mapped. The caller has waited for the device.
+unsafe fn unmap_release(at: u64, bytes: usize, h: cu::CUmemGenericAllocationHandle, led: u64, what: &str) -> Result<()> {
+    let (un, re) = unsafe { (cu::cuMemUnmap(at, bytes), cu::cuMemRelease(h)) };
+    if un == cu::CUresult::CUDA_SUCCESS {
+        crate::memledger::remove(led);
+    }
+    check(un, &format!("cuMemUnmap ({what})")).and(check(re, &format!("cuMemRelease ({what})")))
+}
+
+impl Drop for VmBuf {
+    fn drop(&mut self) {
+        unsafe {
+            cu::cuCtxSetCurrent(self.ctx);
+            // cuMemFree waits for the device, cuMemUnmap does not: kernels still queued may read these pages
+            cu::cuCtxSynchronize();
+            for (i, h) in self.handles.iter_mut().enumerate() {
+                if let Some(h) = h.take() {
+                    cu::cuMemUnmap(self.ptr + (i * self.chunk) as u64, self.chunk);
+                    cu::cuMemRelease(h);
+                    crate::memledger::remove(self.leds[i]);
+                }
+            }
+            if self.ptr != 0 {
+                cu::cuMemAddressFree(self.ptr, self.bytes);
+            }
+        }
+    }
+}
+
+/// One context-sized cache of a conversation (compressed K/V rows or index keys): either one allocation for the whole
+/// context, or (`--turn-grow`) an address range reserved for the whole context with memory mapped behind its first
+/// `mapped()` bytes only, grown as the conversation gets longer (`seats.rs`). `ptr` never changes and the kernels see the
+/// same addresses either way. Nothing may touch bytes past `mapped()`: that is a GPU fault, so every write is checked
+/// first (`gpumodel::GpuModel::check_writable`).
+pub struct SeatBuf {
+    pub ptr: u64,
+    /// bytes for the whole context, mapped or not
+    pub bytes: usize,
+    mem: SeatMem,
+}
+
+enum SeatMem {
+    Whole(Buf),
+    Grows(Grows),
+}
+
+/// The mapped prefix of a growing cache: its mappings in address order, without gaps.
+struct Grows {
+    peer: Option<(i32, cu::CUcontext)>,
+    geo: crate::seats::CacheGeo,
+    segs: Vec<Seg>,
+    mapped: usize,
+    ptr: u64,
+    reserved: usize,
+    ctx: cu::CUcontext,
+    ordinal: i32,
+    dev: i32,
+}
+
+struct Seg {
+    off: usize,
+    bytes: usize,
+    h: cu::CUmemGenericAllocationHandle,
+    /// memory ledger id (DSX_MEMLEDGER)
+    led: u64,
+}
+
+impl SeatBuf {
+    pub fn whole(b: Buf) -> SeatBuf {
+        SeatBuf { ptr: b.ptr, bytes: b.bytes, mem: SeatMem::Whole(b) }
+    }
+
+    /// Bytes backed by GPU memory, from the start.
+    pub fn mapped(&self) -> usize {
+        match &self.mem {
+            SeatMem::Whole(b) => b.bytes,
+            SeatMem::Grows(g) => g.mapped,
+        }
+    }
+
+    pub fn grows(&self) -> bool {
+        matches!(self.mem, SeatMem::Grows(_))
+    }
+
+    /// The geometry of a growing cache and the bytes it has mapped (None for a whole one).
+    pub fn growing(&self) -> Option<(crate::seats::CacheGeo, usize)> {
+        match &self.mem {
+            SeatMem::Whole(_) => None,
+            SeatMem::Grows(g) => Some((g.geo, g.mapped)),
+        }
+    }
+
+    /// Another cache of the same kind and size, empty: whole and zeroed, or growing with nothing mapped.
+    pub fn another(&self, g: &Gpu) -> Result<SeatBuf> {
+        match &self.mem {
+            SeatMem::Whole(b) => Ok(SeatBuf::whole(g.alloc_zeroed(b.bytes)?)),
+            SeatMem::Grows(x) => g.reserve_seat_with(x.geo, x.peer),
+        }
+    }
+
+    /// Map memory behind the rows of the first `tokens` positions (nothing to do when they are, or for a whole cache).
+    /// The new bytes are zeroed on the main stream, like a whole cache at load. On an error what was mapped so far
+    /// stays and is counted. Returns the bytes added.
+    pub fn grow(&mut self, g: &Gpu, tokens: usize) -> Result<usize> {
+        let SeatMem::Grows(x) = &mut self.mem else { return Ok(0) };
+        let from = x.mapped;
+        for (off, n) in x.geo.segments(x.mapped, tokens) {
+            debug_assert_eq!(off, x.mapped);
+            anyhow::ensure!(off + n <= x.reserved, "a conversation's cache cannot grow past the context it was reserved for");
+            x.map(off, n)?;
+            g.memset(x.ptr + off as u64, n)?;
+        }
+        Ok(x.mapped - from)
+    }
+
+    /// Give back the memory of whole growth steps past the first `tokens` positions. Waits for everything queued on
+    /// the GPU first (all streams): a kernel may still read the rows. Between tokens only; nothing may use the rows
+    /// afterwards until `grow` maps them again. Returns the bytes freed.
+    pub fn shrink(&mut self, tokens: usize) -> Result<usize> {
+        let SeatMem::Grows(x) = &mut self.mem else { return Ok(0) };
+        let keep = x.geo.target(tokens);
+        if x.mapped <= keep {
+            return Ok(0);
+        }
+        let from = x.mapped;
+        x.drain()?;
+        while x.segs.last().is_some_and(|s| s.off >= keep) {
+            x.unmap_last()?;
+        }
+        Ok(from - x.mapped)
+    }
+}
+
+fn seat_access(dev: i32, peer: Option<i32>) -> ([cu::CUmemAccessDesc; 2], usize) {
+    use cu::CUmemAccess_flags::*;
+    let desc = |id, flags| cu::CUmemAccessDesc {
+        location: cu::CUmemLocation { type_: cu::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE, id },
+        flags,
+    };
+    ([desc(dev, CU_MEM_ACCESS_FLAGS_PROT_READWRITE),
+      desc(peer.unwrap_or(dev), CU_MEM_ACCESS_FLAGS_PROT_READWRITE)], 1 + usize::from(peer.is_some()))
+}
+
+#[test]
+fn seat_access_tracks_peer() {
+    assert_eq!(seat_access(1, None).1, 1);
+    let (d, n) = seat_access(1, Some(0));
+    assert_eq!((n, d[0].location.id, d[1].location.id), (2, 1, 0));
+    assert_eq!(d[1].flags, cu::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE);
+}
+
+impl Grows {
+    fn drain(&self) -> Result<()> {
+        unsafe {
+            let peer = self.peer.map(|(_, ctx)| {
+                check(cu::cuCtxSetCurrent(ctx), "bind seat peer")?;
+                check(cu::cuCtxSynchronize(), "drain seat peer")
+            }).transpose();
+            check(cu::cuCtxSetCurrent(self.ctx), "bind seat owner")?;
+            check(cu::cuCtxSynchronize(), "drain seat owner")?;
+            peer?;
+        }
+        Ok(())
+    }
+
+    fn map(&mut self, off: usize, n: usize) -> Result<()> {
+        let at = self.ptr + off as u64;
+        let mut h: cu::CUmemGenericAllocationHandle = 0;
+        unsafe {
+            cu::cuCtxSetCurrent(self.ctx);
+            let prop = VmBuf::prop(self.dev);
+            check(cu::cuMemCreate(&mut h, n, &prop, 0), "cuMemCreate (conversation seat)")?;
+            if let Err(e) = check(cu::cuMemMap(at, n, 0, h, 0), "cuMemMap (conversation seat)") {
+                cu::cuMemRelease(h);
+                return Err(e);
+            }
+            let (desc, count) = seat_access(self.dev, self.peer.map(|p| p.0));
+            if let Err(e) = check(cu::cuMemSetAccess(at, n, desc.as_ptr(), count), "cuMemSetAccess (conversation seat)") {
+                cu::cuMemUnmap(at, n);
+                cu::cuMemRelease(h);
+                return Err(e);
+            }
+        }
+        let led = crate::memledger::add(crate::memledger::Dev::Gpu(self.ordinal), n, 0, 0);
+        self.segs.push(Seg { off, bytes: n, h, led });
+        self.mapped = off + n;
+        Ok(())
+    }
+
+    /// Unmap the last mapping. The caller has waited for the device.
+    fn unmap_last(&mut self) -> Result<()> {
+        let Some(s) = self.segs.pop() else { return Ok(()) };
+        // out of the count first: whatever the driver says, these rows are no longer to be used
+        self.mapped = s.off;
+        unsafe { unmap_release(self.ptr + s.off as u64, s.bytes, s.h, s.led, "conversation seat") }
+    }
+}
+
+impl Drop for Grows {
+    fn drop(&mut self) {
+        unsafe {
+            cu::cuCtxSetCurrent(self.ctx);
+            if !self.segs.is_empty() {
+                // cuMemFree waits for the device, cuMemUnmap does not: kernels still queued may read these pages
+                if let Err(e) = self.drain() {
+                    eprintln!("retaining seat after failed drain: {e:#}");
+                    return;
+                }
+            }
+            while !self.segs.is_empty() {
+                if let Err(e) = self.unmap_last() {
+                    eprintln!("conversation seat: {e:#}");
+                }
+            }
+            if self.ptr != 0 {
+                cu::cuMemAddressFree(self.ptr, self.reserved);
             }
         }
     }
@@ -158,12 +495,15 @@ pub struct Gpu {
     pub name: String,
     pub sms: usize,
     pub arch: u32,
-    ctx: cu::CUcontext,
+    pub(crate) ctx: cu::CUcontext,
+    peer_fault: std::cell::OnceCell<HostBuf>,
     pub stream: cu::CUstream,
     /// second stream for copies that overlap the main stream (prefill expert streaming)
     pub side: cu::CUstream,
     /// third stream for small decode work that runs beside the main stream (the hc mixes), joined by events
     pub par: cu::CUstream,
+    /// its kernels were compiled without fused multiply-add (DSX_NOFMA, as resolved for this GPU)
+    pub nofma: bool,
     module: cu::CUmodule,
     blas: Cell<cb::cublasHandle_t>,
 }
@@ -171,7 +511,81 @@ pub struct Gpu {
 #[derive(Clone, Copy)]
 pub struct Event(cu::CUevent);
 
+/// Owning CUDA event destroyed on drop in its originating CUDA context (saving and restoring the
+/// calling thread's current context, like `HostBuf::Drop`). Non-`Copy` so partial construction
+/// failures automatically destroy any already-created events without leaking driver handles.
+pub struct OwnedEvent {
+    raw: cu::CUevent,
+    ctx: cu::CUcontext,
+}
+
+unsafe impl Send for OwnedEvent {}
+
+impl OwnedEvent {
+    #[inline]
+    pub fn raw(&self) -> Event {
+        Event(self.raw)
+    }
+
+    #[inline]
+    fn from_raw(raw: cu::CUevent, ctx: cu::CUcontext) -> Self {
+        Self { raw, ctx }
+    }
+}
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        if self.raw.is_null() {
+            return;
+        }
+        unsafe {
+            let mut prev: cu::CUcontext = std::ptr::null_mut();
+            let _ = cu::cuCtxGetCurrent(&mut prev);
+            let switched = !self.ctx.is_null() && prev != self.ctx;
+            if switched {
+                let _ = cu::cuCtxSetCurrent(self.ctx);
+            }
+            let _ = cu::cuEventDestroy_v2(self.raw);
+            if switched {
+                let _ = cu::cuCtxSetCurrent(prev);
+            }
+        }
+        self.raw = std::ptr::null_mut();
+    }
+}
+
 unsafe impl Send for Gpu {}
+
+/// Drain the context that can still write the allocation, even on an early
+/// host error. Restore the previous context *after* freeing the resource:
+/// Buf::drop binds the receiver, which may differ from the writer.
+pub(crate) fn drop_after_peer_sync<T>(writer: cu::CUcontext, resource: T) {
+    unsafe {
+        let mut prev = std::ptr::null_mut();
+        let saved = cu::cuCtxGetCurrent(&mut prev) == cu::CUresult::CUDA_SUCCESS;
+        if cu::cuCtxSetCurrent(writer) == cu::CUresult::CUDA_SUCCESS
+            && cu::cuCtxSynchronize() == cu::CUresult::CUDA_SUCCESS
+        {
+            drop(resource);
+        } else {
+            // Without a completed fence, freeing could race a late DMA.
+            std::mem::forget(resource);
+            eprintln!("CUDA peer teardown fence failed; retaining allocation");
+        }
+        if saved {
+            let _ = cu::cuCtxSetCurrent(prev);
+        }
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // nv_wait may still publish a timeout into this mapped host word.
+        if let Some(fault) = self.peer_fault.take() {
+            drop_after_peer_sync(self.ctx, fault);
+        }
+    }
+}
 
 impl Gpu {
     pub fn new(ordinal: i32) -> Result<Gpu> {
@@ -216,7 +630,7 @@ impl Gpu {
             };
             let mut module = std::ptr::null_mut();
             check(cu::cuModuleLoadData(&mut module, image.as_ptr() as *const c_void), "cuModuleLoadData")?;
-            Ok(Gpu { ordinal, name, sms, arch: (major * 10 + minor) as u32, ctx, stream, side, par, module, blas: Cell::new(std::ptr::null_mut()) })
+            Ok(Gpu { peer_fault: Default::default(), ordinal, name, sms, arch: (major * 10 + minor) as u32, ctx, stream, side, par, nofma, module, blas: Cell::new(std::ptr::null_mut()) })
         }
     }
 
@@ -270,6 +684,19 @@ impl Gpu {
             self.blas.set(h);
         }
         Ok(self.blas.get())
+    }
+
+    /// Rebind the cached cuBLAS handle (if already created) to `stream`.
+    pub(crate) fn set_blas_stream(&self, stream: cu::CUstream) -> Result<()> {
+        let h = self.blas.get();
+        if !h.is_null() {
+            self.bind();
+            let st = unsafe { cb::cublasSetStream_v2(h, stream.cast()) };
+            if st != cb::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                bail!("cublasSetStream_v2: {st:?}");
+            }
+        }
+        Ok(())
     }
 
     /// y[rows][ldy] (f32) = x[rows][inp] (f16) . w[out][inp]^T (f16), f32 accumulation (tensor cores)
@@ -456,13 +883,65 @@ impl Gpu {
         }
     }
 
+    #[track_caller]
     pub fn alloc(&self, bytes: usize) -> Result<Buf> {
         self.bind();
         let mut p = 0;
         unsafe { check(cu::cuMemAlloc_v2(&mut p, bytes.max(1)), "cuMemAlloc")? };
-        Ok(Buf { ptr: p, bytes, ctx: self.ctx })
+        let led = crate::memledger::add(crate::memledger::Dev::Gpu(self.ordinal), bytes.max(1), 0, 0);
+        Ok(Buf { ptr: p, bytes, ctx: self.ctx, led })
     }
 
+    /// A `VmBuf` of at least `bytes` in chunks of at least `chunk` bytes (rounded up to the allocation granularity),
+    /// every chunk mapped.
+    pub fn alloc_chunked(&self, bytes: usize, chunk: usize) -> Result<VmBuf> {
+        self.bind();
+        let mut dev: cu::CUdevice = 0;
+        unsafe { check(cu::cuDeviceGet(&mut dev, self.ordinal), "cuDeviceGet")? };
+        let prop = VmBuf::prop(dev);
+        let mut gran = 0usize;
+        unsafe { check(cu::cuMemGetAllocationGranularity(&mut gran, &prop, cu::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_MINIMUM), "cuMemGetAllocationGranularity")? };
+        let chunk = chunk.max(1).next_multiple_of(gran.max(1));
+        let n = bytes.max(1).div_ceil(chunk);
+        let mut ptr = 0;
+        unsafe { check(cu::cuMemAddressReserve(&mut ptr, n * chunk, 0, 0, 0), "cuMemAddressReserve")? };
+        let mut v = VmBuf { ptr, bytes: n * chunk, chunk, handles: vec![None; n], leds: vec![0; n], ctx: self.ctx, ordinal: self.ordinal, dev };
+        for i in 0..n {
+            v.map(i)?;
+        }
+        Ok(v)
+    }
+
+    /// A conversation cache that grows (`SeatBuf::grow`): addresses for the whole context (`geo.full` bytes), no memory
+    /// mapped yet. `geo.gran` is raised to the driver's granularity.
+    pub fn reserve_seat(&self, geo: crate::seats::CacheGeo) -> Result<SeatBuf> {
+        self.reserve_seat_peer(geo, None)
+    }
+
+    pub fn reserve_seat_peer(&self, geo: crate::seats::CacheGeo, other: Option<&Gpu>) -> Result<SeatBuf> {
+        let peer = other.map(|gpu| -> Result<_> {
+            let mut dev = 0;
+            unsafe { check(cu::cuDeviceGet(&mut dev, gpu.ordinal), "seat peer device")? };
+            Ok((dev, gpu.ctx))
+        }).transpose()?;
+        self.reserve_seat_with(geo, peer)
+    }
+
+    fn reserve_seat_with(&self, geo: crate::seats::CacheGeo, peer: Option<(i32, cu::CUcontext)>) -> Result<SeatBuf> {
+        self.bind();
+        let mut dev: cu::CUdevice = 0;
+        unsafe { check(cu::cuDeviceGet(&mut dev, self.ordinal), "cuDeviceGet")? };
+        let prop = VmBuf::prop(dev);
+        let mut gran = 0usize;
+        unsafe { check(cu::cuMemGetAllocationGranularity(&mut gran, &prop, cu::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_MINIMUM), "cuMemGetAllocationGranularity")? };
+        let geo = crate::seats::CacheGeo { gran: gran.max(geo.gran).max(1), ..geo };
+        let reserved = geo.full.max(1).next_multiple_of(geo.gran);
+        let mut ptr = 0;
+        unsafe { check(cu::cuMemAddressReserve(&mut ptr, reserved, 0, 0, 0), "cuMemAddressReserve (conversation seat)")? };
+        Ok(SeatBuf { ptr, bytes: geo.full, mem: SeatMem::Grows(Grows { peer, geo, segs: vec![], mapped: 0, ptr, reserved, ctx: self.ctx, ordinal: self.ordinal, dev }) })
+    }
+
+    #[track_caller]
     pub fn alloc_zeroed(&self, bytes: usize) -> Result<Buf> {
         let b = self.alloc(bytes)?;
         self.memset(b.ptr, bytes)?;
@@ -476,6 +955,7 @@ impl Gpu {
 
     /// New buffer holding `data`, in stream order (a NULL-stream cuMemcpyHtoD from pageable memory can return before
     /// its DMA lands, and our non-blocking stream does not wait for it: kernels read stale tails).
+    #[track_caller]
     pub fn upload<T: Copy>(&self, data: &[T]) -> Result<Buf> {
         let b = self.alloc(std::mem::size_of_val(data))?;
         self.htod_sync(b.ptr, data)?;
@@ -521,9 +1001,46 @@ impl Gpu {
         Ok(v)
     }
 
+    // An error-only doorbell. Success requires no extra transfers or syncs.
+    pub(crate) fn peer_fault_ptr(&self) -> Result<u64> {
+        if self.peer_fault.get().is_none() {
+            self.bind();
+            let _ = self.peer_fault.set(HostBuf::new(4)?);
+        }
+        self.peer_fault.get().unwrap().dev_ptr(self)
+    }
+
+    pub(crate) fn check_peer(&self) -> Result<()> {
+        if let Some(f) = self.peer_fault.get() {
+            anyhow::ensure!(unsafe { f.host_ptr().cast::<u32>().read_volatile() } == 0,
+                "NVLink peer timeout or remote abort (sticky)");
+        }
+        Ok(())
+    }
+
     pub fn sync(&self) -> Result<()> {
         self.bind();
-        unsafe { check(cu::cuStreamSynchronize(self.stream), "cuStreamSynchronize") }
+        unsafe { check(cu::cuStreamSynchronize(self.stream), "cuStreamSynchronize") }?;
+        self.check_peer()
+    }
+
+    /// Wait for everything queued on this GPU's context, every stream (main, side, par).
+    pub fn ctx_sync(&self) -> Result<()> {
+        self.bind();
+        unsafe { check(cu::cuCtxSynchronize(), "cuCtxSynchronize") }?;
+        self.check_peer()
+    }
+
+    /// PCI bus id ("0000:2D:00.0"), to match this device with nvidia-smi and Windows
+    pub fn pci_bus_id(&self) -> String {
+        let mut dev = 0;
+        let mut b = [0 as std::ffi::c_char; 32];
+        unsafe {
+            if cu::cuDeviceGet(&mut dev, self.ordinal) as u32 != 0 || cu::cuDeviceGetPCIBusId(b.as_mut_ptr(), b.len() as i32, dev) as u32 != 0 {
+                return String::new();
+            }
+            std::ffi::CStr::from_ptr(b.as_ptr()).to_string_lossy().into_owned()
+        }
     }
 
     pub fn mem_info(&self) -> Result<(usize, usize)> {
@@ -540,12 +1057,44 @@ impl Gpu {
         Ok(Event(e))
     }
 
+    /// Owning event destroyed automatically on drop in this GPU's context.
+    pub fn owned_event(&self) -> Result<OwnedEvent> {
+        let e = self.event()?;
+        Ok(OwnedEvent::from_raw(e.0, self.ctx))
+    }
+
     /// an event with timing enabled (for `elapsed_ms`)
     pub fn timed_event(&self) -> Result<Event> {
         self.bind();
         let mut e = std::ptr::null_mut();
         unsafe { check(cu::cuEventCreate(&mut e, 0), "cuEventCreate")? };
         Ok(Event(e))
+    }
+
+    /// Owning timed event destroyed automatically on drop in this GPU's context.
+    pub fn owned_timed_event(&self) -> Result<OwnedEvent> {
+        let e = self.timed_event()?;
+        Ok(OwnedEvent::from_raw(e.0, self.ctx))
+    }
+
+    /// Destroy a raw `Event` in this GPU's context, saving and restoring the caller's current context.
+    pub fn destroy_event(&self, e: Event) -> Result<()> {
+        if e.0.is_null() {
+            return Ok(());
+        }
+        unsafe {
+            let mut prev: cu::CUcontext = std::ptr::null_mut();
+            let _ = cu::cuCtxGetCurrent(&mut prev);
+            let switched = !self.ctx.is_null() && prev != self.ctx;
+            if switched {
+                let _ = cu::cuCtxSetCurrent(self.ctx);
+            }
+            let r = cu::cuEventDestroy_v2(e.0);
+            if switched {
+                let _ = cu::cuCtxSetCurrent(prev);
+            }
+            check(r, "cuEventDestroy")
+        }
     }
 
     /// milliseconds between two completed timed events
@@ -634,7 +1183,8 @@ impl Gpu {
     /// host waits for the work recorded before `e` (and nothing queued after it)
     pub fn event_sync(&self, e: Event) -> Result<()> {
         self.bind();
-        unsafe { check(cu::cuEventSynchronize(e.0), "cuEventSynchronize") }
+        unsafe { check(cu::cuEventSynchronize(e.0), "cuEventSynchronize") }?;
+        self.check_peer()
     }
 
     pub fn side_sync(&self) -> Result<()> {
@@ -670,8 +1220,15 @@ impl Gpu {
 pub struct HostBuf {
     ptr: *mut u8,
     pub bytes: usize,
+    /// Windows: allocated with VirtualAlloc(MEM_LARGE_PAGES) (freed with VirtualFree, not the Rust allocator)
+    large: bool,
     /// registered ranges (offset, len): one, or 2 GiB pieces for hugepage buffers over 4 GiB
     regs: Vec<(usize, usize)>,
+    /// CUDA context that was current when `regs` were registered (rebound on `Drop` if needed so
+    /// dropping an `Arc<HostBuf>` on a non-engine worker thread can still call `cuMemHostUnregister`).
+    ctx: cu::CUcontext,
+    /// memory ledger id (DSX_MEMLEDGER)
+    led: u64,
 }
 
 unsafe impl Send for HostBuf {}
@@ -682,30 +1239,80 @@ impl HostBuf {
     /// boundary (cuMemcpyHtoDAsync: invalid argument), so callers lay their contents out within pieces
     pub const PIECE: usize = 2 << 30;
 
+    #[track_caller]
     pub fn new(bytes: usize) -> Result<HostBuf> {
+        HostBuf::new_capped(bytes, usize::MAX)
+    }
+
+    /// Like `new`, but registers only the first `pin_max` bytes (whole pieces) with CUDA; the rest stays ordinary
+    /// RAM. For the expert arena on Windows, where 4 KiB pages hit a lock limit (a 78 GB arena refused, a 66 GB one
+    /// left no room for the small pinned buffers): the CPU computes its experts from any RAM, and the few copies of
+    /// unpinned experts to a GPU go through the driver's pageable path (synchronous, slower). Callers put the experts
+    /// they copy most at the start.
+    #[track_caller]
+    pub fn new_capped(bytes: usize, pin_max: usize) -> Result<HostBuf> {
         let align = 2 << 20;
         let size = bytes.div_ceil(align) * align;
         unsafe {
             let layout = std::alloc::Layout::from_size_align(size, align)?;
-            let ptr = std::alloc::alloc(layout);
+            // Windows: 2 MB pages when the account holds "Lock pages in memory" (they are never paged out, so big
+            // buffers are not held to the 4 KiB-page lock limit that refused a 78 GB arena); else the Rust allocator
+            let large_ptr = if size > 1 << 30 { win_large::alloc(size) } else { std::ptr::null_mut() };
+            let large = !large_ptr.is_null();
+            let ptr = if large { large_ptr } else { std::alloc::alloc(layout) };
             if ptr.is_null() {
                 bail!("host alloc of {size} bytes failed");
+            }
+            let want_huge = arena_hugepage_enabled(std::env::var("DSX_ARENA_HUGEPAGE").ok().as_deref());
+            if size > 1 << 30 {
+                // off Windows the buffer is advised MADV_HUGEPAGE below unless DSX_ARENA_HUGEPAGE disables it
+                let pages = if large {
+                    "2 MB"
+                } else if cfg!(windows) {
+                    "4 KiB"
+                } else if !want_huge {
+                    "4 KiB (DSX_ARENA_HUGEPAGE=0)"
+                } else {
+                    "transparent huge (madvise)"
+                };
+                eprintln!("host buffer: {:.1} GB in {pages} pages", size as f64 / 1e9);
             }
             // hugepages, then zero on all cores: zeroing first (alloc_zeroed: posix_memalign + a one-thread memset,
             // 26 s for the 107.6 GB arena) faulted every page in as 4 KiB before the madvise, and 4 KiB pinned pages
             // copy to an RTX 3090 at 13.5 GB/s against 24.6 from hugepages (bench/pcie.cu)
-            libc_madvise(ptr, size);
-            fault_in_paced(ptr, size, align);
+            // large pages arrive committed, resident and zeroed
+            let mut huge_advised = false;
+            if !large {
+                if cfg!(target_os = "linux") && want_huge {
+                    match libc_madvise(ptr, size) {
+                        Ok(()) => {
+                            huge_advised = true;
+                            if size > 1 << 30 {
+                                eprintln!("host buffer: {:.1} GB MADV_HUGEPAGE advised (before cuMemHostRegister)", size as f64 / 1e9);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("host buffer: warning: MADV_HUGEPAGE failed for {:.1} GB: {e} (continuing with default pages)", size as f64 / 1e9);
+                        }
+                    }
+                }
+                if size >= NO_DUMP_BYTES {
+                    leave_out_of_dumps(ptr, size, true);
+                }
+                fault_in_paced(ptr, size, align, huge_advised);
+            }
             // PORTABLE | DEVICEMAP: usable from every context, and addressable by kernels (zero-copy)
             // one cuMemHostRegister of ~100 GB of hugepages raised memory pressure past systemd-oomd's limit within
             // half a minute (a 4 KiB-page buffer of the same size registers in ~8 s without it), so big buffers are
             // registered in 2 GiB pieces, waiting between pieces while pressure is high; the pieces are contiguous and
             // only host pointers into them are used (dev_ptr is for small buffers)
             let piece = if size > 4 << 30 { HostBuf::PIECE } else { size };
+            let mut ctx: cu::CUcontext = std::ptr::null_mut();
+            let _ = cu::cuCtxGetCurrent(&mut ctx);
             let mut regs = vec![];
             let mut off = 0;
             let mut waited = 0f64;
-            while off < size {
+            while off < size && off + piece.min(size - off) <= pin_max {
                 let n = piece.min(size - off);
                 check(cu::cuMemHostRegister_v2(ptr.add(off) as *mut c_void, n, 1 | 2), "cuMemHostRegister")?;
                 regs.push((off, n));
@@ -718,11 +1325,17 @@ impl HostBuf {
             if regs.len() > 1 && std::env::var_os("DSX_TIME_PIN").is_some() {
                 eprintln!("host buffer: registered in {} pieces, {waited:.1} s waiting on memory pressure", regs.len());
             }
-            Ok(HostBuf { ptr, bytes: size, regs })
+            let pinned = regs.iter().map(|r| r.1).sum();
+            let led = crate::memledger::add(crate::memledger::Dev::Host, size, ptr as usize, pinned);
+            Ok(HostBuf { ptr, bytes: size, large, regs, ctx, led })
         }
     }
     pub fn host_ptr(&self) -> *mut u8 {
         self.ptr
+    }
+    /// bytes registered with CUDA (all of them unless created with `new_capped`)
+    pub fn pinned_bytes(&self) -> usize {
+        self.regs.iter().map(|r| r.1).sum()
     }
     /// The device address of this memory in `gpu`'s context (zero-copy access from kernels).
     pub fn dev_ptr(&self, gpu: &Gpu) -> Result<u64> {
@@ -741,17 +1354,127 @@ impl HostBuf {
 
 impl Drop for HostBuf {
     fn drop(&mut self) {
+        crate::memledger::remove(self.led);
         unsafe {
-            for &(off, _) in &self.regs {
-                cu::cuMemHostUnregister(self.ptr.add(off) as *mut c_void);
+            if !self.regs.is_empty() {
+                // `cuMemHostUnregister` requires a bound CUDA context. Save and restore the
+                // calling thread's current context so dropping an `Arc<HostBuf>` from a detached
+                // worker thread (which has no context bound) unregisters cleanly without affecting
+                // engine-thread context state.
+                let mut prev: cu::CUcontext = std::ptr::null_mut();
+                let _ = cu::cuCtxGetCurrent(&mut prev);
+                let switched = !self.ctx.is_null() && prev != self.ctx;
+                if switched {
+                    let _ = cu::cuCtxSetCurrent(self.ctx);
+                }
+                for &(off, _) in &self.regs {
+                    cu::cuMemHostUnregister(self.ptr.add(off) as *mut c_void);
+                }
+                if switched {
+                    let _ = cu::cuCtxSetCurrent(prev);
+                }
             }
-            std::alloc::dealloc(self.ptr, std::alloc::Layout::from_size_align(self.bytes, 2 << 20).unwrap());
+            if self.large {
+                win_large::free(self.ptr);
+            } else {
+                if self.bytes >= NO_DUMP_BYTES {
+                    // the allocator may hand the pages out again
+                    leave_out_of_dumps(self.ptr, self.bytes, false);
+                }
+                std::alloc::dealloc(self.ptr, std::alloc::Layout::from_size_align(self.bytes, 2 << 20).unwrap());
+            }
         }
     }
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+}
+/// Large-page host memory on Windows; elsewhere `alloc` returns null and the caller uses the Rust allocator.
+mod win_large {
+    #[cfg(windows)]
+    mod sys {
+        use std::ffi::c_void;
+        #[repr(C)]
+        pub struct Luid {
+            pub low: u32,
+            pub high: i32,
+        }
+        #[repr(C)]
+        pub struct TokenPrivileges {
+            pub count: u32,
+            pub luid: Luid,
+            pub attributes: u32,
+        }
+        unsafe extern "system" {
+            pub fn GetCurrentProcess() -> isize;
+            pub fn GetLastError() -> u32;
+            pub fn CloseHandle(h: isize) -> i32;
+            pub fn VirtualAlloc(addr: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+            pub fn VirtualFree(addr: *mut c_void, size: usize, kind: u32) -> i32;
+            pub fn GetLargePageMinimum() -> usize;
+        }
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            pub fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+            pub fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut Luid) -> i32;
+            pub fn AdjustTokenPrivileges(token: isize, disable_all: i32, new: *const TokenPrivileges, len: u32,
+                                         prev: *mut c_void, ret_len: *mut u32) -> i32;
+        }
+    }
+
+    /// Enable SeLockMemoryPrivilege in this process (the account must hold "Lock pages in memory") and allocate
+    /// `size` bytes (a multiple of 2 MB) of large pages; null when either step fails.
+    #[cfg(windows)]
+    pub fn alloc(size: usize) -> *mut u8 {
+        use sys::*;
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ok = *ENABLED.get_or_init(|| unsafe {
+            let mut tok = 0isize;
+            if OpenProcessToken(GetCurrentProcess(), 0x0020 | 0x0008, &mut tok) == 0 {
+                return false;
+            }
+            let name: Vec<u16> = "SeLockMemoryPrivilege\0".encode_utf16().collect();
+            let mut tp = TokenPrivileges { count: 1, luid: Luid { low: 0, high: 0 }, attributes: 2 };
+            let r = LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut tp.luid) != 0
+                && AdjustTokenPrivileges(tok, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut()) != 0
+                && GetLastError() == 0; // ERROR_NOT_ALL_ASSIGNED (1300): the account lacks the right
+            CloseHandle(tok);
+            if !r {
+                eprintln!("host buffer: no \"Lock pages in memory\" right; 4 KiB pages");
+            }
+            r
+        });
+        let min = unsafe { GetLargePageMinimum() };
+        if !ok || min == 0 || size % min != 0 {
+            return std::ptr::null_mut();
+        }
+        // MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE
+        let p = unsafe { VirtualAlloc(std::ptr::null_mut(), size, 0x1000 | 0x2000 | 0x2000_0000, 0x04) };
+        if p.is_null() {
+            eprintln!("host buffer: large-page allocation of {:.1} GB failed (error {}); 4 KiB pages", size as f64 / 1e9,
+                      unsafe { GetLastError() });
+        }
+        p as *mut u8
+    }
+    #[cfg(windows)]
+    pub unsafe fn free(p: *mut u8) {
+        unsafe { sys::VirtualFree(p as *mut std::ffi::c_void, 0, 0x8000) };
+    }
+    #[cfg(not(windows))]
+    pub fn alloc(_size: usize) -> *mut u8 {
+        std::ptr::null_mut()
+    }
+    #[cfg(not(windows))]
+    pub unsafe fn free(_p: *mut u8) {}
+}
+
+/// Windows: no transparent huge pages (2 MB pages there need the "Lock pages in memory" right and a dedicated
+/// VirtualAlloc), so the arena uses 4 KiB pages and the page-size advice is a no-op.
+#[cfg(windows)]
+unsafe fn madvise(_addr: *mut c_void, _len: usize, _advice: i32) -> i32 {
+    0
 }
 
 /// /proc/pressure/memory's "some avg10" (percent of the last 10 s with a task stalled on memory)
@@ -766,11 +1489,11 @@ fn mem_pressure() -> f64 {
 /// threads stalling in compaction drove memory pressure past systemd-oomd's limit (50% for 20 s) and got the process
 /// killed; so between chunks this waits while /proc/pressure/memory's "some avg10" is above 20%, and after 60 s of
 /// waiting in total it gives up on hugepages (MADV_NOHUGEPAGE) for the rest.
-unsafe fn fault_in_paced(ptr: *mut u8, size: usize, align: usize) {
+unsafe fn fault_in_paced(ptr: *mut u8, size: usize, align: usize, mut huge: bool) {
     use rayon::prelude::*;
     let pressure = mem_pressure;
     let (base, chunk) = (ptr as usize, 1usize << 30);
-    let (mut waited, mut huge) = (0f64, true);
+    let mut waited = 0f64;
     let mut off = 0;
     while off < size {
         let n = chunk.min(size - off);
@@ -793,7 +1516,139 @@ unsafe fn fault_in_paced(ptr: *mut u8, size: usize, align: usize) {
     }
 }
 
-unsafe fn libc_madvise(p: *mut u8, len: usize) {
+/// Host buffers from this size on are left out of core dumps (Linux): the expert arena (about 92 GB of weights on a 128 GB
+/// machine), the experts on their way to a GPU, the prompt's activations on their way between GPUs, the host cache's slabs.
+/// None of it helps to debug a crash, and a dump with it is cut off before the main thread's stack. The small ones (up to
+/// 8 MiB, the CPU/GPU handshake among them) stay in.
+const NO_DUMP_BYTES: usize = 16 << 20;
+
+/// Leave `len` bytes at `p` (whole pages) out of core dumps, or take them in again. Advice only: a failure is harmless.
+unsafe fn leave_out_of_dumps(p: *mut u8, len: usize, out: bool) {
+    const MADV_DONTDUMP: i32 = 16;
+    const MADV_DODUMP: i32 = 17;
+    if cfg!(target_os = "linux") {
+        unsafe { madvise(p as *mut c_void, len, if out { MADV_DONTDUMP } else { MADV_DODUMP }) };
+    }
+}
+
+const LINUX_PAGE_SIZE: usize = 4096;
+
+/// Parse `DSX_ARENA_HUGEPAGE` (default enabled; `"0"`, `"false"`, `"off"` disable).
+pub fn arena_hugepage_enabled(raw: Option<&str>) -> bool {
+    crate::seats::parse_opt_out_env(raw)
+}
+
+/// Best-effort `madvise(MADV_HUGEPAGE)` on a page-aligned Linux buffer (called before `cuMemHostRegister`).
+#[cfg(target_os = "linux")]
+unsafe fn advise_hugepage_checked(p: *mut u8, len: usize, page_size: usize) -> std::io::Result<()> {
     const MADV_HUGEPAGE: i32 = 14;
-    unsafe { madvise(p as *mut c_void, len, MADV_HUGEPAGE) };
+    if p.is_null() || len == 0 || page_size == 0 || !(p as usize).is_multiple_of(page_size) || !len.is_multiple_of(page_size) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unaligned or empty buffer for MADV_HUGEPAGE (ptr={p:p}, len={len}, page_size={page_size})"),
+        ));
+    }
+    let rc = unsafe { madvise(p as *mut c_void, len, MADV_HUGEPAGE) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+unsafe fn advise_hugepage_checked(_p: *mut u8, _len: usize, _page_size: usize) -> std::io::Result<()> {
+    Ok(())
+}
+
+unsafe fn libc_madvise(p: *mut u8, len: usize) -> std::io::Result<()> {
+    unsafe { advise_hugepage_checked(p, len, LINUX_PAGE_SIZE) }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod dump_tests {
+    use super::*;
+
+    #[test]
+    fn lack_of_memory_is_told_apart_from_other_errors() {
+        use anyhow::Context;
+        let e = |r| check(r, "cuMemCreate").context("a seat").context("a conversation").unwrap_err();
+        let full = e(cu::CUresult::CUDA_ERROR_OUT_OF_MEMORY);
+        assert!(no_memory(&full) && format!("{full:#}").starts_with("a conversation: a seat: cuMemCreate: "), "{full:#}");
+        assert!(!no_memory(&e(cu::CUresult::CUDA_ERROR_INVALID_VALUE)) && !no_memory(&anyhow::anyhow!("out of memory")));
+        // a seat that could not grow, whatever the reason given
+        let seat = for_no_memory(anyhow::anyhow!("rows past the mapped cache").context("a seat")).context("a conversation");
+        assert!(no_memory(&seat) && format!("{seat:#}") == "a conversation: a seat: rows past the mapped cache", "{seat:#}");
+    }
+
+    /// The kernel's own word on a VmFlag of the mapping ("dd" = not in core dump, "hg" = MADV_HUGEPAGE). No GPU is used.
+    fn has_vm_flag(p: *mut u8, flag: &str) -> bool {
+        let at = p as usize;
+        let mut inside = false;
+        for l in std::fs::read_to_string("/proc/self/smaps").unwrap().lines() {
+            if let Some((a, b)) = l.split_once(' ').and_then(|(r, _)| r.split_once('-')).and_then(|(a, b)| Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?))) {
+                inside = (a..b).contains(&at);
+            } else if inside && let Some(f) = l.strip_prefix("VmFlags:") {
+                return f.split_whitespace().any(|f| f == flag);
+            }
+        }
+        panic!("address not mapped");
+    }
+
+    fn left_out(p: *mut u8) -> bool {
+        has_vm_flag(p, "dd")
+    }
+
+    #[test]
+    fn owned_event_null_drop_is_safe_without_cuda() {
+        let e = OwnedEvent::from_raw(std::ptr::null_mut(), std::ptr::null_mut());
+        assert!(e.raw().0.is_null());
+        drop(e);
+    }
+
+    #[test]
+    fn arena_hugepage_env_parsing() {
+        assert!(arena_hugepage_enabled(None));
+        assert!(arena_hugepage_enabled(Some("")));
+        assert!(arena_hugepage_enabled(Some("1")));
+        assert!(arena_hugepage_enabled(Some("true")));
+        assert!(arena_hugepage_enabled(Some("on")));
+        for off in ["0", "false", "FALSE", " off ", "Off"] {
+            assert!(!arena_hugepage_enabled(Some(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn advise_hugepage_helper_validates_and_sets_vm_flag() {
+        let layout = std::alloc::Layout::from_size_align(2 << 20, 2 << 20).unwrap();
+        unsafe {
+            assert!(advise_hugepage_checked(std::ptr::null_mut(), 2 << 20, LINUX_PAGE_SIZE).is_err());
+            let p = std::alloc::alloc(layout);
+            assert!(!p.is_null());
+            assert!(advise_hugepage_checked(p, 0, LINUX_PAGE_SIZE).is_err());
+            assert!(advise_hugepage_checked(p.add(1), 4096, LINUX_PAGE_SIZE).is_err());
+            assert!(advise_hugepage_checked(p, 4095, LINUX_PAGE_SIZE).is_err());
+            advise_hugepage_checked(p, 2 << 20, LINUX_PAGE_SIZE).unwrap();
+            assert!(has_vm_flag(p, "hg"), "expected 'hg' VmFlag after MADV_HUGEPAGE");
+            std::alloc::dealloc(p, layout);
+        }
+    }
+
+    #[test]
+    fn large_host_memory_is_left_out_of_core_dumps_until_it_is_freed() {
+        let layout = std::alloc::Layout::from_size_align(NO_DUMP_BYTES, 2 << 20).unwrap();
+        unsafe {
+            let p = std::alloc::alloc(layout);
+            assert!(!p.is_null() && !left_out(p));
+            // in the order of `HostBuf::new_capped`
+            libc_madvise(p, NO_DUMP_BYTES).unwrap();
+            leave_out_of_dumps(p, NO_DUMP_BYTES, true);
+            assert!(left_out(p) && left_out(p.add(NO_DUMP_BYTES - 1)));
+            fault_in_paced(p, NO_DUMP_BYTES, 2 << 20, true);
+            assert!(left_out(p));
+            leave_out_of_dumps(p, NO_DUMP_BYTES, false);
+            assert!(!left_out(p));
+            std::alloc::dealloc(p, layout);
+        }
+    }
 }

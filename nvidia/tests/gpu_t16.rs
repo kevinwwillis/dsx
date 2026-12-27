@@ -90,7 +90,7 @@ fn t16_decode_matches_reference() {
     let items: Vec<((usize, usize), RawExpert)> = mats.iter().enumerate().map(|(e, m)| ((1, e), RawExpert { gate: &m.0, up: &m.1, down: &m.2, gu, dn })).collect();
     let st = GpuExperts::build(&g, c, &items, true).unwrap();
     let k = 6;
-    for t in [1usize, 2] {
+    for t in [1usize, 2, 3, 4] {
         let sel: Vec<i32> = (0..t * k).map(|j| [3, 9, 0, 5, 7, 1, 2, 6, 8, 4, 1, 3][j % 12]).collect();
         let wts: Vec<f32> = (0..t * k).map(|_| 0.05 + (rng(&mut seed) % 100) as f32 * 0.003).collect();
         let x: Vec<f32> = (0..t * c.dim).map(|_| (rng(&mut seed) % 2001) as f32 / 1000.0 - 1.0).collect();

@@ -2,7 +2,7 @@
 //! The caller does not take part; it spins until every worker is done.
 
 use std::cell::UnsafeCell;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -55,9 +55,15 @@ pub struct Pool {
     handles: Vec<JoinHandle<()>>,
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
     fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u64) -> i32;
+}
+#[cfg(windows)]
+unsafe extern "system" {
+    fn GetCurrentThread() -> isize;
+    fn SetThreadAffinityMask(thread: isize, mask: usize) -> usize;
 }
 
 /// Pin the calling thread to one logical CPU.
@@ -71,22 +77,33 @@ pub fn pin_to_set(cpus: &[usize]) -> bool {
     for &cpu in cpus {
         set[cpu / 64] |= 1 << (cpu % 64);
     }
-    unsafe { sched_setaffinity(0, std::mem::size_of_val(&set), set.as_ptr()) == 0 }
+    #[cfg(unix)]
+    return unsafe { sched_setaffinity(0, std::mem::size_of_val(&set), set.as_ptr()) == 0 };
+    // Windows: one processor group (up to 64 logical CPUs), which covers every machine dsx targets
+    #[cfg(windows)]
+    return set[1..].iter().all(|&w| w == 0) && unsafe { SetThreadAffinityMask(GetCurrentThread(), set[0] as usize) != 0 };
 }
 
 // i7-12700K: CPUs 0-15 are the 8 P-cores (two threads each), 16-19 the E-cores. Every spinning thread gets a CPU
 // of its own: two spinners on one CPU time-slice, and the loser sees its flag milliseconds late.
+// Other CPUs set the layout with DSX_MAIN_CPU, DSX_WORKER_CPU, DSX_AUX_CPUS, DSX_ALL_CPUS and DSX_P_CORES (comma lists);
+// the defaults below are the i7-12700K's.
+fn env_cpus(key: &str, default: &[usize]) -> Vec<usize> {
+    match std::env::var(key) {
+        Ok(v) => v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+        Err(_) => default.to_vec(),
+    }
+}
 /// the thread that enqueues GPU work (alone on P-core 7; its sibling 15 stays nearly idle)
-pub const MAIN_CPU: usize = 14;
+pub static MAIN_CPU: LazyLock<usize> = LazyLock::new(|| env_cpus("DSX_MAIN_CPU", &[14])[0]);
 /// the CPU expert worker's coordinator (spins on the route flag)
-pub const WORKER_CPU: usize = 16;
+pub static WORKER_CPU: LazyLock<usize> = LazyLock::new(|| env_cpus("DSX_WORKER_CPU", &[16])[0]);
 /// the decode Engram prefetch and other helpers: off the pool's, the main thread's and the worker's CPUs
-pub const AUX_CPUS: [usize; 4] = [15, 17, 18, 19];
+pub static AUX_CPUS: LazyLock<Vec<usize>> = LazyLock::new(|| env_cpus("DSX_AUX_CPUS", &[15, 17, 18, 19]));
 /// every CPU (prefill helpers run while the expert pool sleeps)
-pub const ALL_CPUS: [usize; 20] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
-
-/// Logical CPUs 0..15: the 8 P-cores with their hyperthreads on the i7-12700K (and 13700).
-pub const P_CORES: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+pub static ALL_CPUS: LazyLock<Vec<usize>> = LazyLock::new(|| env_cpus("DSX_ALL_CPUS", &(0..20).collect::<Vec<_>>()));
+/// Logical CPUs 0..15: the 8 P-cores with their hyperthreads on the i7-12700K (and 13700); the CPU expert pool's CPUs.
+pub static P_CORES: LazyLock<Vec<usize>> = LazyLock::new(|| env_cpus("DSX_P_CORES", &(0..16).collect::<Vec<_>>()));
 
 /// Where the pinned threads go on this machine.
 ///
@@ -116,9 +133,9 @@ impl Topology {
     pub fn for_cpus(allowed: &[usize]) -> Topology {
         if ALL_CPUS.iter().all(|c| allowed.contains(c)) {
             return Topology {
-                main: MAIN_CPU,
-                worker: WORKER_CPU,
-                pool: P_CORES.iter().copied().filter(|&c| c != MAIN_CPU).collect(),
+                main: *MAIN_CPU,
+                worker: *WORKER_CPU,
+                pool: P_CORES.iter().copied().filter(|&c| c != *MAIN_CPU).collect(),
                 aux: AUX_CPUS.to_vec(),
                 all: ALL_CPUS.to_vec(),
                 reference: true,
@@ -146,9 +163,10 @@ impl Topology {
         14.min(self.pool.len())
     }
 
-    /// most expert-pool threads `DSX_CPU_THREADS` may ask for (the reference layout keeps the main thread's CPU free)
+    /// most expert-pool threads `DSX_CPU_THREADS` may ask for: every pool CPU (the pool never holds the main
+    /// thread's CPU, so it stays free on every layout)
     pub fn max_threads(&self) -> usize {
-        if self.reference { MAIN_CPU } else { self.pool.len() }
+        self.pool.len()
     }
 
     /// On a derived layout no CPU is otherwise idle, so the helpers share the two spinning CPUs. A smaller
@@ -167,7 +185,27 @@ impl Topology {
     }
 }
 
+/// CPUs for background helpers that must stay off the two spinning threads' CPUs (GPU issue, CPU-expert
+/// coordinator): the helper CPUs, else the pool's, without `main` and `worker`; all allowed CPUs as a last resort.
+pub fn background_cpus() -> Vec<usize> {
+    let t = topology();
+    let off = |v: &[usize]| v.iter().copied().filter(|&c| c != t.main && c != t.worker).collect::<Vec<_>>();
+    let a = off(&t.aux);
+    if !a.is_empty() {
+        return a;
+    }
+    let p = off(&t.pool);
+    if !p.is_empty() { p } else { t.all.clone() }
+}
+
 /// the CPUs the calling thread may run on
+#[cfg(windows)]
+pub fn allowed_cpus() -> Vec<usize> {
+    ALL_CPUS.to_vec()
+}
+
+/// the CPUs the calling thread may run on
+#[cfg(unix)]
 pub fn allowed_cpus() -> Vec<usize> {
     let mut set = [0u64; 16];
     if unsafe { sched_getaffinity(0, std::mem::size_of_val(&set), set.as_mut_ptr()) } != 0 {
@@ -312,12 +350,13 @@ mod tests {
         for allowed in [(0..20).collect::<Vec<_>>(), (0..32).collect()] {
             let t = Topology::for_cpus(&allowed);
             assert!(t.reference);
-            assert_eq!((t.main, t.worker), (MAIN_CPU, WORKER_CPU));
+            assert_eq!((t.main, t.worker), (*MAIN_CPU, *WORKER_CPU));
             assert_eq!(t.aux, AUX_CPUS.to_vec());
             assert_eq!(t.all, ALL_CPUS.to_vec());
             // the handoff pool's default 14 threads: CPUs 0-13, as before
             assert_eq!(&t.pool[..t.default_threads()], &(0..14).collect::<Vec<_>>()[..]);
-            assert_eq!(t.max_threads(), MAIN_CPU);
+            assert_eq!(t.max_threads(), t.pool.len());
+            assert!(!t.pool.contains(&t.main));
             assert_eq!(t.sync_pool(), P_CORES.to_vec());
         }
     }

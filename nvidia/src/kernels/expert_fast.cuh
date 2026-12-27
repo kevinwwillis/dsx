@@ -684,48 +684,9 @@ __device__ __forceinline__ void tile_dot(int ty, const uint8_t *const (&m)[NM], 
 }
 
 // ---------------------------------------------------------------- activations
-// x [nvec][k] -> q (permuted, see top), d, s (sums per 64). grid (k / 256, nvec), block 256.
-// With sel != 0, block (0, 0) also writes the call's plan: the distinct resident experts among sel [T][K] in first-
-// occurrence order, each with every token's pick index. plan[0] = count, entry u at plan + 1 + u * PLAN_W.
-// With rot != 0, each 128-wide half of the block is first rotated by an orthonormal Sylvester Hadamard (experts
-// stored as W R see R x; numerics::fwht_blocks on the CPU).
-extern "C" __global__ void quant_act(const float *x, int k, int8_t *q, float *d, short *s, const int *sel,
-                                     const ExpSlot *tab, int layer, int E, int K, int T, int *plan, int rot) {
-  __shared__ float sh[8];
-  __shared__ int ss[8], first[64];
-  __shared__ float fb[256];
+__device__ __forceinline__ void expert_plan(const int *sel, const ExpSlot *tab, int layer,
+                                             int E, int K, int T, int *plan, int *first) {
   int tid = threadIdx.x;
-  size_t i = (size_t)blockIdx.y * k + blockIdx.x * 256 + tid;
-  float v = x[i];
-  if (rot) {
-    fb[tid] = v;
-    __syncthreads();
-#pragma unroll
-    for (int h = 1; h < 128; h <<= 1) {
-      float own = fb[tid], other = fb[tid ^ h];
-      __syncthreads();
-      fb[tid] = (tid & h) ? other - own : own + other;
-      __syncthreads();
-    }
-    v = fb[tid] * 0.08838834764831845f;  // 1 / sqrt(128)
-  }
-  float a = warp_max(fabsf(v));
-  if ((tid & 31) == 0) sh[tid >> 5] = a;
-  __syncthreads();
-  a = sh[0];
-#pragma unroll
-  for (int j = 1; j < 8; j++) a = fmaxf(a, sh[j]);
-  float dd = a / 127.f, id = dd > 0.f ? 1.f / dd : 0.f;
-  int qv = __float2int_rn(v * id);
-  int o = tid & 63;  // weight 16s + 4q + i -> byte 16q + 4s + i of its chunk
-  q[i - o + 16 * ((o >> 2) & 3) + 4 * (o >> 4) + (o & 3)] = (int8_t)qv;
-#pragma unroll
-  for (int b = 1; b < 32; b <<= 1) qv += __shfl_xor_sync(0xffffffff, qv, b);
-  if ((tid & 31) == 0) ss[tid >> 5] = qv;
-  __syncthreads();
-  if ((tid & 63) == 0) s[i >> 6] = (short)(ss[tid >> 5] + ss[(tid >> 5) + 1]);
-  if (tid == 0) d[i >> 8] = dd;
-  if (sel == nullptr || blockIdx.x != 0 || blockIdx.y != 0) return;
   int n = T * K, e = -1, f = 0;
   if (tid < n) {
     e = sel[tid];
@@ -752,6 +713,637 @@ extern "C" __global__ void quant_act(const float *x, int k, int8_t *q, float *d,
     int c = 0;
     for (int j = 0; j < n; j++) c += first[j];
     plan[0] = c;
+  }
+}
+
+// x [nvec][k] -> q (permuted, see top), d, s (sums per 64). grid (k / 256, nvec), block 256.
+// With sel != 0, block (0, 0) also writes the call's plan: the distinct resident experts among sel [T][K] in first-
+// occurrence order, each with every token's pick index. plan[0] = count, entry u at plan + 1 + u * PLAN_W.
+// With rot != 0, each 128-wide half of the block is first rotated by an orthonormal Sylvester Hadamard (experts
+// stored as W R see R x; numerics::fwht_blocks on the CPU).
+extern "C" __global__ void quant_act(const float *x, int k, int8_t *q, float *d, short *s, const int *sel,
+                                     const ExpSlot *tab, int layer, int E, int K, int T, int *plan, int rot) {
+  __shared__ float sh[8];
+  __shared__ int ss[8], first[64];
+  __shared__ float fb[256];
+  int tid = threadIdx.x;
+  int vec = blockIdx.y;
+  if (sel == nullptr && plan != nullptr) {
+    if (vec >= plan[0]) return;
+    vec = plan[1 + vec * PLAN_W + 2];
+  }
+  size_t i = (size_t)vec * k + blockIdx.x * 256 + tid;
+  float v = x[i];
+  if (rot & 1) {
+    fb[tid] = v;
+    __syncthreads();
+#pragma unroll
+    for (int h = 1; h < 128; h <<= 1) {
+      float own = fb[tid], other = fb[tid ^ h];
+      __syncthreads();
+      fb[tid] = (tid & h) ? other - own : own + other;
+      __syncthreads();
+    }
+    v = fb[tid] * 0.08838834764831845f;  // 1 / sqrt(128)
+  }
+  float a = warp_max(fabsf(v));
+  if ((tid & 31) == 0) sh[tid >> 5] = a;
+  __syncthreads();
+  a = sh[0];
+#pragma unroll
+  for (int j = 1; j < 8; j++) a = fmaxf(a, sh[j]);
+  float dd = a / 127.f, id = dd > 0.f ? 1.f / dd : 0.f;
+  int qv = __float2int_rn(v * id);
+  int o = (rot & 2) ? 0 : tid & 63;  // weight 16s + 4q + i -> byte 16q + 4s + i of its chunk
+  q[i - o + 16 * ((o >> 2) & 3) + 4 * (o >> 4) + (o & 3)] = (int8_t)qv;
+#pragma unroll
+  for (int b = 1; b < 32; b <<= 1) qv += __shfl_xor_sync(0xffffffff, qv, b);
+  if (rot & 2) {
+    if ((tid & 31) == 0) s[i >> 5] = (short)qv;
+  } else {
+    if ((tid & 31) == 0) ss[tid >> 5] = qv;
+    __syncthreads();
+    if ((tid & 63) == 0) s[i >> 6] = (short)(ss[tid >> 5] + ss[(tid >> 5) + 1]);
+  }
+  if (tid == 0) d[i >> 8] = dd;
+  if (sel == nullptr || blockIdx.x != 0 || blockIdx.y != 0) return;
+  expert_plan(sel, tab, layer, E, K, T, plan, first);
+}
+
+// Single-token (T = 1) dp4a quant_act that also publishes the contiguous 64B-aligned aux_pkt
+// (sel[0..K], wts[0..K], unpermuted xq[k], xd[k/256], per-32 xs[k/32]) into mapped pinned Xch with coalesced 16B stores.
+// Bit-identical to quant_act(..., T=1, rot | 2) for both local VRAM (q, d, s, plan) and aux_pkt.
+// Grid (k / 256, 1, 1), block 256.
+extern "C" __global__ void __launch_bounds__(256) quant_act_pub(
+    const float *x, int k, int8_t *q, float *d, short *s, const int *sel, const float *wts,
+    const ExpSlot *tab, int layer, int E, int K, int *plan, int rot,
+    uint8_t *aux_pkt, int xd_off, int xs_off) {
+  __shared__ float sh[8];
+  __shared__ int first[64];
+  __shared__ float fb[256];
+  __align__(16) __shared__ int8_t sq[256];
+  __align__(16) __shared__ short ss_out[8];
+  int tid = threadIdx.x;
+  int bx = blockIdx.x;
+  size_t i = (size_t)bx * 256 + tid;
+  float v = x[i];
+  if (rot & 1) {
+    fb[tid] = v;
+    __syncthreads();
+#pragma unroll
+    for (int h = 1; h < 128; h <<= 1) {
+      float own = fb[tid], other = fb[tid ^ h];
+      __syncthreads();
+      fb[tid] = (tid & h) ? other - own : own + other;
+      __syncthreads();
+    }
+    v = fb[tid] * 0.08838834764831845f;  // 1 / sqrt(128)
+  }
+  float a = warp_max(fabsf(v));
+  if ((tid & 31) == 0) sh[tid >> 5] = a;
+  __syncthreads();
+  a = sh[0];
+#pragma unroll
+  for (int j = 1; j < 8; j++) a = fmaxf(a, sh[j]);
+  float dd = a / 127.f, id = dd > 0.f ? 1.f / dd : 0.f;
+  int qv = __float2int_rn(v * id);
+  int8_t qb = (int8_t)qv;
+  q[i] = qb;
+  sq[tid] = qb;
+#pragma unroll
+  for (int b = 1; b < 32; b <<= 1) qv += __shfl_xor_sync(0xffffffff, qv, b);
+  if ((tid & 31) == 0) {
+    short sv = (short)qv;
+    s[i >> 5] = sv;
+    ss_out[tid >> 5] = sv;
+  }
+  if (tid == 0) d[bx] = dd;
+  __syncthreads();
+  if (tid < 16) {
+    ((int4 *)(aux_pkt + 64 + (size_t)bx * 256))[tid] = ((const int4 *)sq)[tid];
+  }
+  if (tid == 0) {
+    ((float *)(aux_pkt + xd_off))[bx] = dd;
+    ((int4 *)(aux_pkt + xs_off))[bx] = *(const int4 *)ss_out;
+  }
+  if (bx != 0) return;
+  if (tid < K) {
+    ((int *)aux_pkt)[tid] = sel[tid];
+    ((float *)(aux_pkt + 32))[tid] = wts[tid];
+  }
+  int e = -1, f = 0;
+  if (tid < K) {
+    e = sel[tid];
+    f = tab[layer * E + e].gate != ~0ull;
+    for (int j = 0; j < tid; j++) f &= sel[j] != e;
+  }
+  if (tid < 64) first[tid] = f;
+  __syncthreads();
+  if (f) {
+    int u = 0;
+    for (int j = 0; j < tid; j++) u += first[j];
+    int *ent = plan + 1 + u * PLAN_W;
+    ent[0] = e;
+    ent[1] = 0;
+    int jt = -1;
+    for (int j = 0; j < K; j++)
+      if (sel[j] == e) jt = j;
+    ent[2] = jt;
+    for (int t = 1; t < 8; t++) ent[2 + t] = -1;
+  }
+  if (tid == 0) {
+    int c = 0;
+    for (int j = 0; j < K; j++) c += first[j];
+    plan[0] = c;
+  }
+}
+
+// Single-token aux GPU ingest + plan build: copies packed `aux_pkt` (`n_vec4` x 16B) from mapped pinned host memory
+// (`src`) into local VRAM (`dst`) via coalesced 128-bit cache-volatile loads (bypassing L1 so PCIe reads are fresh),
+// and builds this GPU's resident expert `plan` for `layer` in the same launch.
+// When `src == dst` (packet already copied via single cuMemcpyHtoDAsync), skips the copy and only builds `plan`.
+// Grid (1, 1, 1), block 256.
+extern "C" __global__ void __launch_bounds__(256) aux_ingest_plan(
+    const uint8_t *src, uint8_t *dst, int n_vec4,
+    const ExpSlot *tab, int layer, int E, int K, int *plan) {
+  __shared__ int ssel[8];
+  __shared__ int first[64];
+  int tid = threadIdx.x;
+  if (src != dst) {
+    for (int i = tid; i < n_vec4; i += 256) {
+      uint4 v;
+      const uint4 *p = (const uint4 *)src + i;
+      asm volatile("ld.global.cv.v4.u32 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                   : "l"(p));
+      ((uint4 *)dst)[i] = v;
+      if (i == 0) {
+        ssel[0] = (int)v.x;
+        ssel[1] = (int)v.y;
+        ssel[2] = (int)v.z;
+        ssel[3] = (int)v.w;
+      } else if (i == 1) {
+        ssel[4] = (int)v.x;
+        ssel[5] = (int)v.y;
+        ssel[6] = (int)v.z;
+        ssel[7] = (int)v.w;
+      }
+    }
+  } else {
+    if (tid < K) ssel[tid] = ((const int *)dst)[tid];
+  }
+  __syncthreads();
+  int e = -1, f = 0;
+  if (tid < K) {
+    e = ssel[tid];
+    f = tab[layer * E + e].gate != ~0ull;
+    for (int j = 0; j < tid; j++) f &= ssel[j] != e;
+  }
+  if (tid < 64) first[tid] = f;
+  __syncthreads();
+  if (f) {
+    int u = 0;
+    for (int j = 0; j < tid; j++) u += first[j];
+    int *ent = plan + 1 + u * PLAN_W;
+    ent[0] = e;
+    ent[1] = 0;
+    int jt = -1;
+    for (int j = 0; j < K; j++)
+      if (ssel[j] == e) jt = j;
+    ent[2] = jt;
+    for (int t = 1; t < 8; t++) ent[2 + t] = -1;
+  }
+  if (tid == 0) {
+    int c = 0;
+    for (int j = 0; j < K; j++) c += first[j];
+    plan[0] = c;
+  }
+}
+
+// ---------------------------------------------------------------- single-token IQ routed experts (LPR=16 dp4a turbo)
+// Half-warp (16 lanes) owns 1 row (GU) or 2 rows (DOWN, tail-paired on odd nb):
+// sub = (tid >> 3) & 1 handles even/odd 256-blocks in exact KS=2 order (0 bit mismatches vs moe_*_fast).
+// quant_act with rot & 2 supplies unpermuted xq/hq and per-32 activation sums in xs/hs.
+__device__ __forceinline__ int t1_iq1s_eval(unsigned q, unsigned h, int4 a, int4 b, int s32, const unsigned *g4) {
+  unsigned i0 = (q & 0xffu) | ((h & 0x007u) << 8);
+  unsigned i1 = ((q >> 8) & 0xffu) | ((h & 0x038u) << 5);
+  unsigned i2 = ((q >> 16) & 0xffu) | ((h & 0x1c0u) << 2);
+  unsigned i3 = (q >> 24) | ((h & 0xe00u) >> 1);
+  unsigned v0 = g4[i0], v1 = g4[i1], v2 = g4[i2], v3 = g4[i3];
+  int dot = 0;
+  dot = __dp4a(int(v0 & 0x0f0f0f0fu), a.x, dot);
+  dot = __dp4a(int((v0 >> 4) & 0x0f0f0f0fu), a.y, dot);
+  dot = __dp4a(int(v1 & 0x0f0f0f0fu), a.z, dot);
+  dot = __dp4a(int((v1 >> 4) & 0x0f0f0f0fu), a.w, dot);
+  dot = __dp4a(int(v2 & 0x0f0f0f0fu), b.x, dot);
+  dot = __dp4a(int((v2 >> 4) & 0x0f0f0f0fu), b.y, dot);
+  dot = __dp4a(int(v3 & 0x0f0f0f0fu), b.z, dot);
+  dot = __dp4a(int((v3 >> 4) & 0x0f0f0f0fu), b.w, dot);
+  return (8 * dot - ((h & 0x8000u) ? 9 : 7) * s32) * int(2 * ((h >> 12) & 7u) + 1);
+}
+
+__device__ __forceinline__ int t1_iq2_eval(uint2 pair, int4 a, int4 b, const uint2 *G) {
+  unsigned q = pair.x, h = pair.y;
+  int dot = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    unsigned gi = (q >> (8 * j)) & 255u;
+    unsigned si = (h >> (7 * j)) & 127u;
+    uint2 gv = G[gi];
+    unsigned bl = ((si & 15u) * 0x00204081u) & 0x01010101u;
+    unsigned bh_nib = (si >> 4) | ((__popc(si) & 1u) << 3);
+    unsigned bh = (bh_nib * 0x00204081u) & 0x01010101u;
+    unsigned ml = bl * 0xffu;
+    unsigned mh = bh * 0xffu;
+    int lo = comp4(j < 2 ? a : b, 2 * (j & 1));
+    int hi = comp4(j < 2 ? a : b, 2 * (j & 1) + 1);
+    dot = __dp4a(int((gv.x ^ ml) + bl), lo, dot);
+    dot = __dp4a(int((gv.y ^ mh) + bh), hi, dot);
+  }
+  return dot * int(2 * (h >> 28) + 1);
+}
+
+// Grid (inter / 16, min(K, 2), 1), block 256. Processes 2 experts per block iteration when available to reuse xq/xs/xd
+// across 4 matrices (gate0, up0, gate1, up1) and amortizes the 8 KB SMEM iq1s_grid4 copy across experts.
+extern "C" __global__ void __launch_bounds__(256, 4) moe_gu_iq1s_t1(
+    const ExpSlot *tab, int layer, int E, const int *plan, const float *wts, int K,
+    const uint8_t *store, const int8_t *xq, const float *xd, const short *xs,
+    float *h, int inter, int dim, float lim) {
+  int n = plan[0];
+  if ((int)blockIdx.y >= n) return;
+  __shared__ unsigned g4[2048];
+  int tid = threadIdx.x;
+  for (int i = tid; i < 512; i += 256)
+    ((uint4 *)g4)[i] = __ldg((const uint4 *)iq1s_grid4 + i);
+  __syncthreads();
+
+  int row = blockIdx.x * 16 + (tid >> 4);
+  if (row >= inter) return;
+  int t16 = tid & 15;
+  int sub = (tid >> 3) & 1;
+  int ib = tid & 7;
+  int nb = dim >> 8;
+  size_t d_off = (size_t)inter * nb * 48;
+  int step = gridDim.y;
+
+  int u = blockIdx.y;
+  for (; u + step < n; u += 2 * step) {
+    const int *ent0 = plan + 1 + u * PLAN_W;
+    const int *ent1 = plan + 1 + (u + step) * PLAN_W;
+    const ExpSlot &s0 = tab[layer * E + ent0[0]];
+    const ExpSlot &s1 = tab[layer * E + ent1[0]];
+    const uint8_t *mg0 = store + s0.gate, *mu0 = store + s0.up;
+    const uint8_t *mg1 = store + s1.gate, *mu1 = store + s1.up;
+    const __half *dg0 = (const __half *)(mg0 + d_off), *du0 = (const __half *)(mu0 + d_off);
+    const __half *dg1 = (const __half *)(mg1 + d_off), *du1 = (const __half *)(mu1 + d_off);
+
+    float ag0 = 0.f, au0 = 0.f, ag1 = 0.f, au1 = 0.f;
+    for (int b0 = 0; b0 + 1 < nb; b0 += 2) {
+      int b = b0 + sub;
+      const int *xp = (const int *)xq + b * 64 + ib * 8;
+      int4 a = __ldg((const int4 *)xp), bv = __ldg((const int4 *)xp + 1);
+      int s32 = (int)__ldg(xs + b * 8 + ib);
+      float dx = (ib == 0) ? (0.125f * __ldg(xd + b)) : 0.f;
+      int idx = row * nb + b;
+      const uint8_t *pg0 = mg0 + (size_t)idx * 48, *pu0 = mu0 + (size_t)idx * 48;
+      const uint8_t *pg1 = mg1 + (size_t)idx * 48, *pu1 = mu1 + (size_t)idx * 48;
+      unsigned qg0 = __ldg((const unsigned *)pg0 + ib), hg0 = __ldg((const unsigned short *)(pg0 + 32) + ib);
+      unsigned qu0 = __ldg((const unsigned *)pu0 + ib), hu0 = __ldg((const unsigned short *)(pu0 + 32) + ib);
+      unsigned qg1 = __ldg((const unsigned *)pg1 + ib), hg1 = __ldg((const unsigned short *)(pg1 + 32) + ib);
+      unsigned qu1 = __ldg((const unsigned *)pu1 + ib), hu1 = __ldg((const unsigned short *)(pu1 + 32) + ib);
+      float sg0 = (ib == 0) ? (dx * __half2float(__ldg(dg0 + idx))) : 0.f;
+      float su0 = (ib == 0) ? (dx * __half2float(__ldg(du0 + idx))) : 0.f;
+      float sg1 = (ib == 0) ? (dx * __half2float(__ldg(dg1 + idx))) : 0.f;
+      float su1 = (ib == 0) ? (dx * __half2float(__ldg(du1 + idx))) : 0.f;
+      int dg_0 = t1_iq1s_eval(qg0, hg0, a, bv, s32, g4);
+      int du_0 = t1_iq1s_eval(qu0, hu0, a, bv, s32, g4);
+      int dg_1 = t1_iq1s_eval(qg1, hg1, a, bv, s32, g4);
+      int du_1 = t1_iq1s_eval(qu1, hu1, a, bv, s32, g4);
+#pragma unroll
+      for (int o = 4; o; o >>= 1) {
+        dg_0 += __shfl_down_sync(0xffffffff, dg_0, o, 8);
+        du_0 += __shfl_down_sync(0xffffffff, du_0, o, 8);
+        dg_1 += __shfl_down_sync(0xffffffff, dg_1, o, 8);
+        du_1 += __shfl_down_sync(0xffffffff, du_1, o, 8);
+      }
+      if (ib == 0) {
+        ag0 += sg0 * (float)dg_0;
+        au0 += su0 * (float)du_0;
+        ag1 += sg1 * (float)dg_1;
+        au1 += su1 * (float)du_1;
+      }
+    }
+    if (nb & 1) {
+      int b = nb - 1;
+      int dg_0 = 0, du_0 = 0, dg_1 = 0, du_1 = 0;
+      float sg0 = 0.f, su0 = 0.f, sg1 = 0.f, su1 = 0.f;
+      if (sub == 0) {
+        const int *xp = (const int *)xq + b * 64 + ib * 8;
+        int4 a = __ldg((const int4 *)xp), bv = __ldg((const int4 *)xp + 1);
+        int s32 = (int)__ldg(xs + b * 8 + ib);
+        float dx = (ib == 0) ? (0.125f * __ldg(xd + b)) : 0.f;
+        int idx = row * nb + b;
+        const uint8_t *pg0 = mg0 + (size_t)idx * 48, *pu0 = mu0 + (size_t)idx * 48;
+        const uint8_t *pg1 = mg1 + (size_t)idx * 48, *pu1 = mu1 + (size_t)idx * 48;
+        unsigned qg0 = __ldg((const unsigned *)pg0 + ib), hg0 = __ldg((const unsigned short *)(pg0 + 32) + ib);
+        unsigned qu0 = __ldg((const unsigned *)pu0 + ib), hu0 = __ldg((const unsigned short *)(pu0 + 32) + ib);
+        unsigned qg1 = __ldg((const unsigned *)pg1 + ib), hg1 = __ldg((const unsigned short *)(pg1 + 32) + ib);
+        unsigned qu1 = __ldg((const unsigned *)pu1 + ib), hu1 = __ldg((const unsigned short *)(pu1 + 32) + ib);
+        sg0 = (ib == 0) ? (dx * __half2float(__ldg(dg0 + idx))) : 0.f;
+        su0 = (ib == 0) ? (dx * __half2float(__ldg(du0 + idx))) : 0.f;
+        sg1 = (ib == 0) ? (dx * __half2float(__ldg(dg1 + idx))) : 0.f;
+        su1 = (ib == 0) ? (dx * __half2float(__ldg(du1 + idx))) : 0.f;
+        dg_0 = t1_iq1s_eval(qg0, hg0, a, bv, s32, g4);
+        du_0 = t1_iq1s_eval(qu0, hu0, a, bv, s32, g4);
+        dg_1 = t1_iq1s_eval(qg1, hg1, a, bv, s32, g4);
+        du_1 = t1_iq1s_eval(qu1, hu1, a, bv, s32, g4);
+      }
+#pragma unroll
+      for (int o = 4; o; o >>= 1) {
+        dg_0 += __shfl_down_sync(0xffffffff, dg_0, o, 8);
+        du_0 += __shfl_down_sync(0xffffffff, du_0, o, 8);
+        dg_1 += __shfl_down_sync(0xffffffff, dg_1, o, 8);
+        du_1 += __shfl_down_sync(0xffffffff, du_1, o, 8);
+      }
+      if (sub == 0 && ib == 0) {
+        ag0 += sg0 * (float)dg_0;
+        au0 += su0 * (float)du_0;
+        ag1 += sg1 * (float)dg_1;
+        au1 += su1 * (float)du_1;
+      }
+    }
+    ag0 += __shfl_down_sync(0xffffffff, ag0, 8, 16);
+    au0 += __shfl_down_sync(0xffffffff, au0, 8, 16);
+    ag1 += __shfl_down_sync(0xffffffff, ag1, 8, 16);
+    au1 += __shfl_down_sync(0xffffffff, au1, 8, 16);
+    if (t16 == 0) {
+      int jt0 = ent0[2], jt1 = ent1[2];
+      float gv0 = fminf(ag0, lim), uc0 = fminf(fmaxf(au0, -lim), lim);
+      float gv1 = fminf(ag1, lim), uc1 = fminf(fmaxf(au1, -lim), lim);
+      h[jt0 * inter + row] = bf16r(gv0 / (1.f + expf(-gv0)) * uc0 * wts[jt0]);
+      h[jt1 * inter + row] = bf16r(gv1 / (1.f + expf(-gv1)) * uc1 * wts[jt1]);
+    }
+  }
+  if (u < n) {
+    const int *ent = plan + 1 + u * PLAN_W;
+    const ExpSlot &s = tab[layer * E + ent[0]];
+    const uint8_t *mg = store + s.gate, *mu = store + s.up;
+    const __half *dg = (const __half *)(mg + d_off), *du = (const __half *)(mu + d_off);
+    float ag = 0.f, au = 0.f;
+    for (int b0 = 0; b0 + 1 < nb; b0 += 2) {
+      int b = b0 + sub;
+      const int *xp = (const int *)xq + b * 64 + ib * 8;
+      int4 a = __ldg((const int4 *)xp), bv = __ldg((const int4 *)xp + 1);
+      int s32 = (int)__ldg(xs + b * 8 + ib);
+      float dx = (ib == 0) ? (0.125f * __ldg(xd + b)) : 0.f;
+      int idx = row * nb + b;
+      const uint8_t *pg = mg + (size_t)idx * 48, *pu = mu + (size_t)idx * 48;
+      unsigned qg = __ldg((const unsigned *)pg + ib), hg = __ldg((const unsigned short *)(pg + 32) + ib);
+      unsigned qu = __ldg((const unsigned *)pu + ib), hu = __ldg((const unsigned short *)(pu + 32) + ib);
+      float sg = (ib == 0) ? (dx * __half2float(__ldg(dg + idx))) : 0.f;
+      float su = (ib == 0) ? (dx * __half2float(__ldg(du + idx))) : 0.f;
+      int dotg = t1_iq1s_eval(qg, hg, a, bv, s32, g4);
+      int dotu = t1_iq1s_eval(qu, hu, a, bv, s32, g4);
+#pragma unroll
+      for (int o = 4; o; o >>= 1) {
+        dotg += __shfl_down_sync(0xffffffff, dotg, o, 8);
+        dotu += __shfl_down_sync(0xffffffff, dotu, o, 8);
+      }
+      if (ib == 0) {
+        ag += sg * (float)dotg;
+        au += su * (float)dotu;
+      }
+    }
+    if (nb & 1) {
+      int b = nb - 1;
+      int dotg = 0, dotu = 0;
+      float sg = 0.f, su = 0.f;
+      if (sub == 0) {
+        const int *xp = (const int *)xq + b * 64 + ib * 8;
+        int4 a = __ldg((const int4 *)xp), bv = __ldg((const int4 *)xp + 1);
+        int s32 = (int)__ldg(xs + b * 8 + ib);
+        float dx = (ib == 0) ? (0.125f * __ldg(xd + b)) : 0.f;
+        int idx = row * nb + b;
+        const uint8_t *pg = mg + (size_t)idx * 48, *pu = mu + (size_t)idx * 48;
+        unsigned qg = __ldg((const unsigned *)pg + ib), hg = __ldg((const unsigned short *)(pg + 32) + ib);
+        unsigned qu = __ldg((const unsigned *)pu + ib), hu = __ldg((const unsigned short *)(pu + 32) + ib);
+        sg = (ib == 0) ? (dx * __half2float(__ldg(dg + idx))) : 0.f;
+        su = (ib == 0) ? (dx * __half2float(__ldg(du + idx))) : 0.f;
+        dotg = t1_iq1s_eval(qg, hg, a, bv, s32, g4);
+        dotu = t1_iq1s_eval(qu, hu, a, bv, s32, g4);
+      }
+#pragma unroll
+      for (int o = 4; o; o >>= 1) {
+        dotg += __shfl_down_sync(0xffffffff, dotg, o, 8);
+        dotu += __shfl_down_sync(0xffffffff, dotu, o, 8);
+      }
+      if (sub == 0 && ib == 0) {
+        ag += sg * (float)dotg;
+        au += su * (float)dotu;
+      }
+    }
+    ag += __shfl_down_sync(0xffffffff, ag, 8, 16);
+    au += __shfl_down_sync(0xffffffff, au, 8, 16);
+    if (t16 == 0) {
+      int jt = ent[2];
+      float gv = fminf(ag, lim), uc = fminf(fmaxf(au, -lim), lim);
+      h[jt * inter + row] = bf16r(gv / (1.f + expf(-gv)) * uc * wts[jt]);
+    }
+  }
+}
+
+// Grid (dim / 32, 1, 1), block 256. Each half-warp handles 2 output rows with tail-pairing on odd nb (100% lane use).
+extern "C" __global__ void __launch_bounds__(256, 4) moe_down_iq1s_t1(
+    const ExpSlot *tab, int layer, int E, const int *plan, const uint8_t *store,
+    const int8_t *hq, const float *hd, const short *hs, float *out, int inter, int dim) {
+  int n = plan[0];
+  int tid = threadIdx.x;
+  int row0 = blockIdx.x * 32 + (tid >> 4) * 2;
+  if ((int)blockIdx.x * 32 >= dim) return;
+  int t16 = tid & 15;
+  int sub = (tid >> 3) & 1;
+  int ib = tid & 7;
+  if (n <= 0) {
+    if (tid < 8) ((float4 *)out)[blockIdx.x * 8 + tid] = make_float4(0.f, 0.f, 0.f, 0.f);
+    return;
+  }
+  __shared__ unsigned g4[2048];
+  __align__(16) __shared__ float sout[32];
+  for (int i = tid; i < 512; i += 256)
+    ((uint4 *)g4)[i] = __ldg((const uint4 *)iq1s_grid4 + i);
+  __syncthreads();
+
+  int nb = inter >> 8;
+  size_t d_off = (size_t)dim * nb * 48;
+  float total0 = 0.f, total1 = 0.f;
+
+  for (int u = 0; u < n; ++u) {
+    const int *ent = plan + 1 + u * PLAN_W;
+    const uint8_t *m = store + tab[layer * E + ent[0]].down;
+    const __half *d = (const __half *)(m + d_off);
+    int off = ent[2] * inter;
+    const int8_t *xq = hq + off;
+    const float *xd = hd + (off >> 8);
+    const short *xs = hs + (off >> 5);
+    float acc0 = 0.f, acc1 = 0.f;
+
+    for (int b0 = 0; b0 + 1 < nb; b0 += 2) {
+      int b = b0 + sub;
+      const int *xp = (const int *)xq + b * 64 + ib * 8;
+      int4 a = __ldg((const int4 *)xp), bv = __ldg((const int4 *)xp + 1);
+      int s32 = (int)__ldg(xs + b * 8 + ib);
+      float dx = (ib == 0) ? (0.125f * __ldg(xd + b)) : 0.f;
+      int idx0 = row0 * nb + b;
+      int idx1 = (row0 + 1) * nb + b;
+      const uint8_t *p0 = m + (size_t)idx0 * 48;
+      const uint8_t *p1 = m + (size_t)idx1 * 48;
+      unsigned q0 = __ldg((const unsigned *)p0 + ib);
+      unsigned h0 = __ldg((const unsigned short *)(p0 + 32) + ib);
+      unsigned q1 = __ldg((const unsigned *)p1 + ib);
+      unsigned h1 = __ldg((const unsigned short *)(p1 + 32) + ib);
+      float sc0 = (ib == 0) ? (dx * __half2float(__ldg(d + idx0))) : 0.f;
+      float sc1 = (ib == 0) ? (dx * __half2float(__ldg(d + idx1))) : 0.f;
+      int dot0 = t1_iq1s_eval(q0, h0, a, bv, s32, g4);
+      int dot1 = t1_iq1s_eval(q1, h1, a, bv, s32, g4);
+#pragma unroll
+      for (int o = 4; o; o >>= 1) {
+        dot0 += __shfl_down_sync(0xffffffff, dot0, o, 8);
+        dot1 += __shfl_down_sync(0xffffffff, dot1, o, 8);
+      }
+      if (ib == 0) {
+        acc0 += sc0 * (float)dot0;
+        acc1 += sc1 * (float)dot1;
+      }
+    }
+    if (nb & 1) {
+      int b = nb - 1;
+      const int *xp = (const int *)xq + b * 64 + ib * 8;
+      int4 a = __ldg((const int4 *)xp), bv = __ldg((const int4 *)xp + 1);
+      int s32 = (int)__ldg(xs + b * 8 + ib);
+      float dx = (ib == 0) ? (0.125f * __ldg(xd + b)) : 0.f;
+      int idx = (row0 + sub) * nb + b;
+      const uint8_t *p = m + (size_t)idx * 48;
+      unsigned q = __ldg((const unsigned *)p + ib);
+      unsigned h = __ldg((const unsigned short *)(p + 32) + ib);
+      float sc = (ib == 0) ? (dx * __half2float(__ldg(d + idx))) : 0.f;
+      int dot = t1_iq1s_eval(q, h, a, bv, s32, g4);
+#pragma unroll
+      for (int o = 4; o; o >>= 1) dot += __shfl_down_sync(0xffffffff, dot, o, 8);
+      float sc1 = __shfl_down_sync(0xffffffff, sc, 8, 16);
+      int dot1 = __shfl_down_sync(0xffffffff, dot, 8, 16);
+      if (t16 == 0) {
+        acc0 += sc * (float)dot;
+        acc1 += sc1 * (float)dot1;
+      }
+    }
+    float v0 = acc0 + __shfl_down_sync(0xffffffff, acc0, 8, 16);
+    float v1 = acc1 + __shfl_down_sync(0xffffffff, acc1, 8, 16);
+    if (t16 == 0) {
+      total0 += v0;
+      total1 += v1;
+    }
+  }
+  if (t16 == 0) {
+    int hw = tid >> 4;
+    sout[hw * 2] = total0;
+    sout[hw * 2 + 1] = total1;
+  }
+  __syncthreads();
+  if (tid < 8) {
+    ((float4 *)out)[blockIdx.x * 8 + tid] = ((const float4 *)sout)[tid];
+  }
+}
+
+// Grid (dim / 32, 1, 1), block 256. Uses 2 KB static SMEM iq2xxs_grid + ALU parity signs (no ksigns_mask32 smem).
+extern "C" __global__ void __launch_bounds__(256, 4) moe_down_iq2xxs_t1(
+    const ExpSlot *tab, int layer, int E, const int *plan, const uint8_t *store,
+    const int8_t *hq, const float *hd, float *out, int inter, int dim) {
+  int n = plan[0];
+  int tid = threadIdx.x;
+  int row0 = blockIdx.x * 32 + (tid >> 4) * 2;
+  if ((int)blockIdx.x * 32 >= dim) return;
+  int t16 = tid & 15;
+  int sub = (tid >> 3) & 1;
+  int ib = tid & 7;
+  if (n <= 0) {
+    if (tid < 8) ((float4 *)out)[blockIdx.x * 8 + tid] = make_float4(0.f, 0.f, 0.f, 0.f);
+    return;
+  }
+  __shared__ uint2 G[256];
+  __align__(16) __shared__ float sout[32];
+  unsigned long long g = __ldg(iq2xxs_grid + tid);
+  G[tid] = make_uint2((unsigned)g, (unsigned)(g >> 32));
+  __syncthreads();
+
+  int nb = inter >> 8;
+  size_t d_off = (size_t)dim * nb * 64;
+  float total0 = 0.f, total1 = 0.f;
+
+  for (int u = 0; u < n; ++u) {
+    const int *ent = plan + 1 + u * PLAN_W;
+    const uint8_t *m = store + tab[layer * E + ent[0]].down;
+    const __half *d = (const __half *)(m + d_off);
+    int off = ent[2] * inter;
+    const int8_t *xq = hq + off;
+    const float *xd = hd + (off >> 8);
+    float acc0 = 0.f, acc1 = 0.f;
+
+    for (int b0 = 0; b0 + 1 < nb; b0 += 2) {
+      int b = b0 + sub;
+      const int *xp = (const int *)xq + b * 64 + ib * 8;
+      int4 a = __ldg((const int4 *)xp), bv = __ldg((const int4 *)xp + 1);
+      float dx = (ib == 0) ? (0.125f * __ldg(xd + b)) : 0.f;
+      int idx0 = row0 * nb + b;
+      int idx1 = (row0 + 1) * nb + b;
+      uint2 pr0 = __ldg((const uint2 *)(m + (size_t)idx0 * 64) + ib);
+      uint2 pr1 = __ldg((const uint2 *)(m + (size_t)idx1 * 64) + ib);
+      float sc0 = (ib == 0) ? (dx * __half2float(__ldg(d + idx0))) : 0.f;
+      float sc1 = (ib == 0) ? (dx * __half2float(__ldg(d + idx1))) : 0.f;
+      int dot0 = t1_iq2_eval(pr0, a, bv, G);
+      int dot1 = t1_iq2_eval(pr1, a, bv, G);
+#pragma unroll
+      for (int o = 4; o; o >>= 1) {
+        dot0 += __shfl_down_sync(0xffffffff, dot0, o, 8);
+        dot1 += __shfl_down_sync(0xffffffff, dot1, o, 8);
+      }
+      if (ib == 0) {
+        acc0 += sc0 * (float)dot0;
+        acc1 += sc1 * (float)dot1;
+      }
+    }
+    if (nb & 1) {
+      int b = nb - 1;
+      const int *xp = (const int *)xq + b * 64 + ib * 8;
+      int4 a = __ldg((const int4 *)xp), bv = __ldg((const int4 *)xp + 1);
+      float dx = (ib == 0) ? (0.125f * __ldg(xd + b)) : 0.f;
+      int idx = (row0 + sub) * nb + b;
+      uint2 pr = __ldg((const uint2 *)(m + (size_t)idx * 64) + ib);
+      float sc = (ib == 0) ? (dx * __half2float(__ldg(d + idx))) : 0.f;
+      int dot = t1_iq2_eval(pr, a, bv, G);
+#pragma unroll
+      for (int o = 4; o; o >>= 1) dot += __shfl_down_sync(0xffffffff, dot, o, 8);
+      float sc1 = __shfl_down_sync(0xffffffff, sc, 8, 16);
+      int dot1 = __shfl_down_sync(0xffffffff, dot, 8, 16);
+      if (t16 == 0) {
+        acc0 += sc * (float)dot;
+        acc1 += sc1 * (float)dot1;
+      }
+    }
+    float v0 = acc0 + __shfl_down_sync(0xffffffff, acc0, 8, 16);
+    float v1 = acc1 + __shfl_down_sync(0xffffffff, acc1, 8, 16);
+    if (t16 == 0) {
+      total0 += v0;
+      total1 += v1;
+    }
+  }
+  if (t16 == 0) {
+    int hw = tid >> 4;
+    sout[hw * 2] = total0;
+    sout[hw * 2 + 1] = total1;
+  }
+  __syncthreads();
+  if (tid < 8) {
+    ((float4 *)out)[blockIdx.x * 8 + tid] = ((const float4 *)sout)[tid];
   }
 }
 

@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 
 use deepseek_recipe::anthropic::MessagesRequest;
 use deepseek_recipe::openai::ChatCompletionRequest;
-use deepseek_recipe::request::{ConversionOptions, ProtocolRequest};
-use deepseek_recipe_encoding::PromptEncoding;
+use deepseek_recipe::request::{ConversionOptions, ModelVersion, ProtocolRequest};
+use deepseek_recipe_encoding::{PromptEncoding, PromptTokenizer};
 use deepseek_recipe_encoding::v4::dsv41::DeepseekV41Encoding;
 use dsx_core::server::mock::{MOCK_REASONING, MOCK_REPLY, MockEngine, MockMode};
-use dsx_core::server::{AppState, Engine, EngineHandle, ServerConfig};
+use dsx_core::server::{AppState, BatchEngine, Engine, EngineHandle, GenParams, ServerConfig};
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
@@ -31,11 +31,21 @@ async fn start(mode: MockMode, delay_ms: u64) -> String {
 }
 
 async fn start_cfg(mode: MockMode, delay_ms: u64, cfg: ServerConfig) -> String {
+    start_full(mode, delay_ms, cfg, None).await
+}
+
+async fn start_full(mode: MockMode, delay_ms: u64, cfg: ServerConfig, cached: Option<usize>) -> String {
+    start_mock(mode, delay_ms, cfg, cached, None).await
+}
+
+async fn start_mock(mode: MockMode, delay_ms: u64, cfg: ServerConfig, cached: Option<usize>, fail_after: Option<usize>) -> String {
     let tok = tokenizer();
     let t2 = tok.clone();
     let engine = EngineHandle::spawn(move || {
         let mut m = MockEngine::new(t2, mode);
         m.delay = Duration::from_millis(delay_ms);
+        m.cached = cached;
+        m.fail_after = fail_after;
         Ok(Box::new(m) as Box<dyn Engine>)
     })
     .unwrap();
@@ -98,9 +108,19 @@ fn weather_tool_anthropic() -> Value {
         "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}])
 }
 
+/// The library's own conversion, accepting the test model names as the server does.
+fn opts() -> ConversionOptions {
+    ConversionOptions::default().with_model_alias("m", ModelVersion::DeepseekV41Flash).with_model_alias("deepseek-v4.1-flash", ModelVersion::DeepseekV41Flash)
+}
+
+/// The library's own token encoding (template control tokens by id, message text as plain text).
+fn lib_encode(conv: &deepseek_recipe_core::conversation::Conversation) -> usize {
+    DeepseekV41Encoding::new().with_tokenizer(PromptTokenizer::new(&tokenizer())).encode(conv).unwrap().len()
+}
+
 fn chat_prompt_tokens(body: &Value) -> usize {
-    let conv = serde_json::from_value::<ChatCompletionRequest>(body.clone()).unwrap().convert(ConversionOptions::default()).unwrap();
-    DeepseekV41Encoding::new().with_tokenizer(tokenizer()).encode(&conv.conversation).unwrap().len()
+    let conv = serde_json::from_value::<ChatCompletionRequest>(body.clone()).unwrap().convert(opts()).unwrap();
+    lib_encode(&conv.conversation)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -290,8 +310,8 @@ async fn long_prompt_token_count() {
     // Anthropic count_tokens agrees with what /v1/messages prefills
     let mb = json!({"model": "m", "max_tokens": 64, "system": "Be terse.", "messages": [{"role": "user", "content": long}]});
     let c = post_json(&base, "/v1/messages/count_tokens", mb.clone()).await["input_tokens"].as_u64().unwrap();
-    let conv = serde_json::from_value::<MessagesRequest>(mb.clone()).unwrap().convert(ConversionOptions::default()).unwrap();
-    assert_eq!(c as usize, DeepseekV41Encoding::new().with_tokenizer(tokenizer()).encode(&conv.conversation).unwrap().len());
+    let conv = serde_json::from_value::<MessagesRequest>(mb.clone()).unwrap().convert(opts()).unwrap();
+    assert_eq!(c as usize, lib_encode(&conv.conversation));
     let m = post_json(&base, "/v1/messages", mb).await;
     assert_eq!(m["usage"]["input_tokens"].as_u64().unwrap(), c);
     // over the context window: 400
@@ -439,6 +459,84 @@ async fn large_request_bodies_are_accepted() {
     assert_ne!(status, 413, "{}", &text[..text.len().min(200)]);
 }
 
+/// Prompt tokens an engine served from its cache reach the client's usage (streamed and not), capped at the prompt
+/// length; an engine that does not report it gives 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn openai_usage_reports_cached_prompt_tokens() {
+    let msgs = json!([{"role": "user", "content": "Hello"}]);
+    for (cached, want) in [(None, 0u64), (Some(3usize), 3), (Some(1_000_000), u64::MAX)] {
+        let base = start_full(MockMode::Scripted, 0, ServerConfig::default(), cached).await;
+        let r = post_json(&base, "/v1/chat/completions", json!({"model": "m", "messages": msgs})).await;
+        let prompt = r["usage"]["prompt_tokens"].as_u64().unwrap();
+        let want = want.min(prompt);
+        assert_eq!(r["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(), Some(want), "{cached:?}: {}", r["usage"]);
+        let (status, text) = post(&base, "/v1/chat/completions", json!({"model": "m", "stream": true,
+            "stream_options": {"include_usage": true}, "messages": msgs})).await;
+        assert_eq!(status, 200);
+        let ev = sse(&text);
+        let usage = ev.iter().rev().find(|(_, d)| d["usage"].is_object()).map(|(_, d)| d["usage"].clone()).unwrap();
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"].as_u64(), Some(want), "{cached:?} stream: {usage}");
+        let content: String = ev.iter().filter_map(|(_, d)| d["choices"].get(0)?["delta"]["content"].as_str().map(String::from)).collect();
+        assert_eq!(content, MOCK_REPLY);
+    }
+}
+
+/// The first protocol event (role chunk / message_start / response.created) is not held back while the engine reads
+/// the prompt: with or without cache reporting it arrives long before a slow first token (review of 0bce367).
+#[tokio::test(flavor = "multi_thread")]
+async fn first_event_is_not_delayed_by_prefill() {
+    for cached in [None, Some(3usize)] {
+        // 1500 ms before each token stands in for a long prompt read
+        let base = start_full(MockMode::Scripted, 1500, ServerConfig::default(), cached).await;
+        let t0 = std::time::Instant::now();
+        let mut r = reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({"model": "m", "stream": true, "max_tokens": 1, "messages": [{"role": "user", "content": "Hello"}]}))
+            .send()
+            .await
+            .unwrap();
+        let mut buf = String::new();
+        while !buf.contains("data: {") {
+            let chunk = r.chunk().await.unwrap().expect("stream ended before any data event");
+            buf += &String::from_utf8_lossy(&chunk);
+        }
+        let ms = t0.elapsed().as_millis();
+        assert!(ms < 1000, "{cached:?}: first data event after {ms} ms");
+        let first = buf.split("data: ").nth(1).unwrap().split("\n\n").next().unwrap();
+        let v: Value = serde_json::from_str(first).unwrap();
+        assert_eq!(v["choices"][0]["delta"]["role"], "assistant", "{cached:?}: {first}");
+    }
+}
+
+/// An engine failure during a streamed request ends the stream with the protocol's error event, not a normal finish
+///; non-streamed requests get HTTP 500 as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_reports_engine_errors() {
+    for fail_after in [0usize, 2] {
+        let base = start_mock(MockMode::Scripted, 0, ServerConfig::default(), None, Some(fail_after)).await;
+        let msgs = json!([{"role": "user", "content": "Hello"}]);
+        let (status, _) = post(&base, "/v1/chat/completions", json!({"model": "m", "messages": msgs})).await;
+        assert_eq!(status, 500, "non-stream after {fail_after}");
+        for (path, body) in [
+            ("/v1/chat/completions", json!({"model": "m", "stream": true, "messages": msgs})),
+            ("/v1/messages", json!({"model": "m", "stream": true, "max_tokens": 50, "messages": msgs})),
+            ("/v1/responses", json!({"model": "m", "stream": true, "input": "Hello"})),
+        ] {
+            let (status, text) = post(&base, path, body).await;
+            assert_eq!(status, 200, "{path}");
+            let ev = sse(&text);
+            let last = &ev.last().unwrap();
+            let is_err = last.0 == "error" || last.1.get("error").is_some();
+            assert!(is_err, "{path} after {fail_after}: last event {last:?}");
+            assert!(last.1.to_string().contains("mock engine failure"), "{path}: {last:?}");
+            assert!(!text.contains("[DONE]"), "{path}: [DONE] after an error");
+            assert!(!text.contains("\"finish_reason\":\"stop\""), "{path}: normal finish after an error");
+            assert!(!text.contains("message_stop"), "{path}: message_stop after an error");
+            assert!(!text.contains("response.completed"), "{path}: response.completed after an error");
+        }
+    }
+}
+
 /// An engine that reports `n` prompt tokens served from a cache, then replies like the scripted mock.
 struct CachedMock {
     inner: MockEngine,
@@ -481,4 +579,396 @@ async fn usage_reports_cached_prompt_tokens() {
     assert_eq!(u["prompt_tokens_details"]["cached_tokens"], 7);
     let m = post_json(&base, "/v1/messages", json!({"model": "m", "max_tokens": 64, "messages": msgs})).await;
     assert_eq!(m["usage"]["cache_read_input_tokens"], 7);
+}
+
+/// A batch engine for the planned stop: every sequence echoes its prompt over and over, one token per step, and it
+/// notes what is called in which order.
+struct NotedBatch {
+    room: usize,
+    step: Duration,
+    save: Duration,
+    seqs: std::collections::BTreeMap<u64, Vec<u32>>,
+    n: usize,
+    notes: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl BatchEngine for NotedBatch {
+    fn has_room(&self) -> bool {
+        self.seqs.len() < self.room
+    }
+    fn start(&mut self, id: u64, prompt: &[u32], _: &GenParams) -> anyhow::Result<()> {
+        self.seqs.insert(id, prompt.to_vec());
+        Ok(())
+    }
+    fn step(&mut self) -> anyhow::Result<Vec<(u64, u32)>> {
+        std::thread::sleep(self.step);
+        self.n += 1;
+        Ok(self.seqs.iter().map(|(&id, p)| (id, p[self.n % p.len()])).collect())
+    }
+    fn finish(&mut self, id: u64) {
+        self.seqs.remove(&id);
+        self.notes.lock().unwrap().push(format!("finish {id}"));
+    }
+    fn stop(&mut self, until: Instant) {
+        self.notes.lock().unwrap().push(format!("stop, {} running", self.seqs.len()));
+        std::thread::sleep(self.save.min(until.saturating_duration_since(Instant::now())));
+        self.notes.lock().unwrap().push("saved".into());
+    }
+}
+
+async fn start_noted(room: usize, step_ms: u64, save_ms: u64) -> (String, EngineHandle, Arc<std::sync::Mutex<Vec<String>>>) {
+    let notes = Arc::new(std::sync::Mutex::new(vec![]));
+    let n = notes.clone();
+    let engine = EngineHandle::spawn_batch(move || {
+        Ok(Box::new(NotedBatch { room, step: Duration::from_millis(step_ms), save: Duration::from_millis(save_ms), seqs: Default::default(), n: 0, notes: n }) as Box<dyn BatchEngine>)
+    })
+    .unwrap();
+    let st = AppState::new(engine.clone(), tokenizer(), ServerConfig::default()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(dsx_core::server::serve(listener, st));
+    (base, engine, notes)
+}
+
+async fn pending(e: &EngineHandle, n: usize) {
+    let t = Instant::now();
+    while e.pending() != n {
+        assert!(t.elapsed() < Duration::from_secs(5), "{} pending, not {n}", e.pending());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn three_streams() -> [(&'static str, Value); 3] {
+    let msgs = json!([{"role": "user", "content": "Hello there"}]);
+    [
+        ("/v1/chat/completions", json!({"model": "m", "stream": true, "messages": msgs})),
+        ("/v1/messages", json!({"model": "m", "stream": true, "max_tokens": 5000, "messages": msgs})),
+        ("/v1/responses", json!({"model": "m", "stream": true, "input": "Hello there"})),
+    ]
+}
+
+/// A planned stop: replies in progress end with the protocol's error event, never like a finished or a cut-off-at-the-
+/// limit reply; requests that wait or come later get a 503 to try again; only then the engine saves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn planned_stop_ends_replies_with_a_retryable_error_and_then_saves() {
+    let (base, engine, notes) = start_noted(4, 10, 300).await;
+    let mut running = vec![];
+    for (path, body) in three_streams() {
+        let base = base.clone();
+        running.push(tokio::spawn(async move { (path, post(&base, path, body).await) }));
+    }
+    let plain = |path: &'static str, body: Value| {
+        let base = base.clone();
+        tokio::spawn(async move { reqwest::Client::new().post(format!("{base}{path}")).json(&body).send().await.unwrap() })
+    };
+    let msgs = json!([{"role": "user", "content": "Hello there"}]);
+    let whole = plain("/v1/chat/completions", json!({"model": "m", "messages": msgs}));
+    pending(&engine, 4).await;
+    // a fifth one waits for a place
+    let queued = plain("/v1/messages", json!({"model": "m", "max_tokens": 5000, "messages": msgs}));
+    pending(&engine, 5).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let e = engine.clone();
+    let stop = tokio::task::spawn_blocking(move || e.stop(Duration::from_secs(10)));
+    while !engine.stopping() {
+        tokio::task::yield_now().await;
+    }
+    let late = plain("/v1/chat/completions", json!({"model": "m", "stream": true, "messages": msgs}));
+    assert!(stop.await.unwrap(), "the engine was done in time");
+
+    for r in running {
+        let (path, (status, text)) = r.await.unwrap();
+        assert_eq!(status, 200, "{path}");
+        let ev = sse(&text);
+        assert!(ev.len() > 3, "{path}: it was being written");
+        let (name, last) = ev.last().unwrap();
+        match path {
+            "/v1/chat/completions" => assert_eq!((name.as_str(), &last["error"]["code"], &last["error"]["type"]), ("", &json!("server_stopping"), &json!("server_error"))),
+            "/v1/messages" => assert_eq!((name.as_str(), &last["type"], &last["error"]["type"]), ("error", &json!("error"), &json!("overloaded_error"))),
+            _ => assert_eq!((name.as_str(), &last["type"], &last["code"]), ("error", &json!("error"), &json!("server_stopping"))),
+        }
+        assert!(last.to_string().contains("send the request again"));
+        for never in ["[DONE]", "\"finish_reason\":\"", "message_stop", "\"stop_reason\":\"", "response.completed", "response.incomplete"] {
+            assert!(!text.contains(never), "{path}: {never} in a cut reply");
+        }
+    }
+    for (name, r) in [("whole", whole), ("queued", queued), ("late", late)] {
+        let r = r.await.unwrap();
+        assert_eq!((r.status().as_u16(), r.headers().get("retry-after").map(|v| v.to_str().unwrap())), (503, Some("120")), "{name}");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["type"], if name == "queued" { "overloaded_error" } else { "server_error" }, "{name}: {v}");
+    }
+    assert_eq!(engine.pending(), 0);
+    let notes = notes.lock().unwrap();
+    assert_eq!(notes[..4].iter().filter(|n| n.starts_with("finish")).count(), 4, "{notes:?}");
+    assert_eq!(notes[4..], ["stop, 0 running", "saved"], "{notes:?}");
+}
+
+/// An engine whose background work goes on until a request arrives or the server stops.
+struct MakesWay(dsx_core::server::Calls, bool);
+
+impl BatchEngine for MakesWay {
+    fn has_room(&self) -> bool {
+        !self.1
+    }
+    fn start(&mut self, _: u64, _: &[u32], _: &GenParams) -> anyhow::Result<()> {
+        self.1 = true;
+        Ok(())
+    }
+    fn step(&mut self) -> anyhow::Result<Vec<(u64, u32)>> {
+        Ok(vec![])
+    }
+    fn finish(&mut self, _: u64) {
+        self.1 = false;
+    }
+    fn take_ended(&mut self) -> Vec<(u64, dsx_core::server::Finish)> {
+        if self.1 { vec![(1, dsx_core::server::Finish::Stop)] } else { vec![] }
+    }
+    fn idle(&mut self) -> bool {
+        let t = Instant::now();
+        while !self.0.any() && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        false
+    }
+    fn attach(&mut self, calls: dsx_core::server::Calls) {
+        self.0 = calls;
+    }
+}
+
+/// Background work sees a request that arrives while it runs (an idle save stops then).
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_work_sees_a_request_arrive() {
+    let engine = EngineHandle::spawn_batch(|| Ok(Box::new(MakesWay(Default::default(), false)) as Box<dyn BatchEngine>)).unwrap();
+    // long enough for `idle` to be at it
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let t = Instant::now();
+    let p = GenParams { max_new: 5, temperature: 0.0, top_p: 1.0, seed: None, stop_token_ids: vec![], hesitation: None, thinking_budget: None, images: Default::default() };
+    let mut rx = engine.submit("a".into(), vec![1, 2], p).unwrap();
+    while !matches!(rx.recv().await.expect("an answer"), dsx_core::server::Event::Done { .. }) {}
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+}
+
+/// ... and a planned stop, which saves with a time limit of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_work_sees_a_stop() {
+    let engine = EngineHandle::spawn_batch(|| Ok(Box::new(MakesWay(Default::default(), false)) as Box<dyn BatchEngine>)).unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let t = Instant::now();
+    assert!(tokio::task::spawn_blocking(move || engine.stop(Duration::from_secs(10))).await.unwrap());
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+}
+
+/// Releases ten seats, 100 ms each: while nothing runs (`idle`), or in the step of a request.
+struct Releases(dsx_core::server::Calls, Arc<std::sync::atomic::AtomicUsize>, MakesWay);
+
+impl Releases {
+    fn release(&self, idle: bool) {
+        for _ in self.0.until(idle, (0..10).collect()) {
+            std::thread::sleep(Duration::from_millis(100));
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl BatchEngine for Releases {
+    fn has_room(&self) -> bool {
+        self.2.has_room()
+    }
+    fn start(&mut self, id: u64, p: &[u32], g: &GenParams) -> anyhow::Result<()> {
+        self.2.start(id, p, g)
+    }
+    fn step(&mut self) -> anyhow::Result<Vec<(u64, u32)>> {
+        self.release(false);
+        Ok(vec![])
+    }
+    fn finish(&mut self, id: u64) {
+        self.2.finish(id)
+    }
+    fn take_ended(&mut self) -> Vec<(u64, dsx_core::server::Finish)> {
+        self.2.take_ended()
+    }
+    fn idle(&mut self) -> bool {
+        self.release(true);
+        false
+    }
+    fn attach(&mut self, calls: dsx_core::server::Calls) {
+        self.0 = calls;
+    }
+}
+
+/// Seats released one after the other: a request comes between two of them when nothing ran, a stop always does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_comes_between_two_seats() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let made = || {
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let k = n.clone();
+        (EngineHandle::spawn_batch(move || Ok(Box::new(Releases(Default::default(), k, MakesWay(Default::default(), false))) as Box<dyn BatchEngine>)).unwrap(), n)
+    };
+    let p = || GenParams { max_new: 5, temperature: 0.0, top_p: 1.0, seed: None, stop_token_ids: vec![], hesitation: None, thinking_budget: None, images: Default::default() };
+    let began = |n: Arc<std::sync::atomic::AtomicUsize>, from: usize| async move {
+        while n.load(SeqCst) <= from {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    // in `idle`: the request gets its step (all ten, though it counts as pending itself) after at most two more
+    let (engine, n) = made();
+    began(n.clone(), 0).await;
+    let mut rx = engine.submit("a".into(), vec![1, 2], p()).unwrap();
+    while !matches!(rx.recv().await.expect("an answer"), dsx_core::server::Event::Done { .. }) {}
+    let all = n.load(SeqCst);
+    assert!((11..=13).contains(&all), "{all}");
+    // a stop, in a step
+    let (engine, n) = made();
+    let _rx = engine.submit("a".into(), vec![1, 2], p()).unwrap();
+    began(n.clone(), 0).await;
+    let t = Instant::now();
+    assert!(tokio::task::spawn_blocking(move || engine.stop(Duration::from_secs(10))).await.unwrap());
+    assert!(t.elapsed() < Duration::from_millis(500) && n.load(SeqCst) < 5, "{:?}, {}", t.elapsed(), n.load(SeqCst));
+}
+
+/// The time limit: a save that takes too long, and a step that never ends, do not hold the stop up.
+#[tokio::test(flavor = "multi_thread")]
+async fn planned_stop_keeps_its_time_limit() {
+    let (_, engine, notes) = start_noted(1, 10, 60_000).await;
+    let t = Instant::now();
+    let e = engine.clone();
+    assert!(tokio::task::spawn_blocking(move || e.stop(Duration::from_millis(500))).await.unwrap());
+    assert!(t.elapsed() >= Duration::from_millis(450) && t.elapsed() < Duration::from_millis(1400), "{:?}", t.elapsed());
+    assert_eq!(*notes.lock().unwrap(), ["stop, 0 running", "saved"]);
+
+    let (base, engine, notes) = start_noted(1, 60_000, 0).await;
+    let r = tokio::spawn(async move { post(&base, "/v1/responses", json!({"model": "m", "input": "Hello"})).await });
+    pending(&engine, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t = Instant::now();
+    let e = engine.clone();
+    assert!(!tokio::task::spawn_blocking(move || e.stop(Duration::from_millis(200))).await.unwrap());
+    assert!(t.elapsed() < Duration::from_millis(2000), "{:?}", t.elapsed());
+    assert!(notes.lock().unwrap().is_empty() && !r.is_finished());
+    r.abort();
+}
+
+/// The same for an engine that runs one request at a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn planned_stop_of_a_single_engine() {
+    let tok = tokenizer();
+    let t2 = tok.clone();
+    let engine = EngineHandle::spawn(move || {
+        let mut m = MockEngine::new(t2, MockMode::Scripted);
+        m.delay = Duration::from_millis(100);
+        Ok(Box::new(m) as Box<dyn Engine>)
+    })
+    .unwrap();
+    let st = AppState::new(engine.clone(), tok, ServerConfig::default()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(dsx_core::server::serve(listener, st));
+    let mut running = vec![];
+    for (path, body) in three_streams().into_iter().take(2) {
+        let base = base.clone();
+        running.push(tokio::spawn(async move { post(&base, path, body).await.1 }));
+    }
+    pending(&engine, 2).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let e = engine.clone();
+    assert!(tokio::task::spawn_blocking(move || e.stop(Duration::from_secs(5))).await.unwrap());
+    for r in running {
+        let text = r.await.unwrap();
+        assert!(sse(&text).last().unwrap().1.to_string().contains("send the request again"), "{text}");
+    }
+    assert_eq!(engine.pending(), 0);
+}
+
+/// Capture the actual token IDs and per-request sampling state at the HTTP/engine boundary.
+struct Capture(std::sync::mpsc::Sender<(Vec<u32>, GenParams)>);
+
+impl Engine for Capture {
+    fn generate(&mut self, prompt: &[u32], p: &GenParams, _: &mut dyn FnMut(u32) -> bool) -> anyhow::Result<dsx_core::server::Finish> {
+        self.0.send((prompt.to_vec(), p.clone()))?;
+        Ok(dsx_core::server::Finish::Stop)
+    }
+}
+
+#[tokio::test]
+async fn exact_effort_prompt_and_budget_on_all_routes() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let engine = EngineHandle::spawn(move || Ok(Box::new(Capture(tx)))).unwrap();
+    let tok = tokenizer();
+    let cfg = ServerConfig { reasoning_effort_default: Some("25".parse().unwrap()), thinking_budget: 2, ..Default::default() };
+    let st = AppState::new(engine, tok.clone(), cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(dsx_core::server::serve(listener, st));
+    let chat = "/v1/chat/completions";
+    let messages = json!([{"role":"user","content":"Hello"}]);
+    let check = |score: u8, budget: bool| {
+        let (ids, params) = rx.try_recv().unwrap();
+        assert_eq!(params.thinking_budget.is_some(), budget);
+        let text = tok.decode(&ids, false).unwrap();
+        if score == 0 {
+            assert!(!text.contains("Reasoning Effort:"));
+            assert!(text.ends_with("</think>"));
+        } else {
+            assert_eq!(text, format!("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: {score} (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hello<｜Assistant｜><think>"));
+            assert_eq!(ids.last(), tok.token_to_id("<think>").as_ref());
+        }
+        ids
+    };
+    for n in [1, 25, 50, 75, 100] {
+        post_json(&base, chat, json!({"messages":messages,"reasoning_effort":n})).await;
+        let ids = check(n, true);
+        post_json(&base, chat, json!({"messages":messages,"chat_template_kwargs":{"reasoning_effort":n.to_string()}})).await;
+        assert_eq!(ids, check(n, true));
+        let reply = post_json(&base, "/v1/responses", json!({"input":"Hello","reasoning":{"effort":n},"max_thinking_tokens":0})).await;
+        assert_eq!(reply["reasoning"]["effort"], n);
+        assert_eq!(ids, check(n, false));
+    }
+    for (alias, n) in [("none",0),("minimal",50),("low",50),("medium",75),("high",75),("xhigh",75),("ultra",100),("max",100)] {
+        post_json(&base, chat, json!({"messages":messages,"reasoning_effort":alias})).await;
+        check(n, n != 0);
+    }
+    post_json(&base, chat, json!({"messages":messages,"thinking_token_budget":0})).await;
+    check(25, false);
+    post_json(&base, chat, json!({"messages":messages,"thinking":false,"reasoning_effort":1})).await;
+    check(0, false);
+    post_json(&base, "/v1/messages", json!({"messages":messages,"max_tokens":20,"max_thinking_tokens":1})).await;
+    check(25, true);
+}
+
+#[tokio::test]
+async fn bad_effort_and_budget_return_400() {
+    let base = start(MockMode::Scripted, 0).await;
+    let messages = json!([{"role":"user","content":"Hello"}]);
+    for n in [json!(0), json!(101), json!(-5), json!("abc"), json!(1.5), json!("0"), json!("101")] {
+        for (path, body) in [
+            ("/v1/chat/completions", json!({"messages":messages,"reasoning_effort":n})),
+            ("/v1/chat/completions", json!({"messages":messages,"chat_template_kwargs":{"reasoning_effort":n}})),
+            ("/v1/responses", json!({"input":"Hello","reasoning":{"effort":n}})),
+        ] {
+            let (status, text) = post(&base, path, body).await;
+            assert_eq!(status, 400, "{text}");
+            assert!(text.contains("1..=100"), "{text}");
+        }
+    }
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+        let (status, text) = post(&base, path, json!({"thinking_token_budget":-1})).await;
+        assert_eq!(status, 400);
+        assert!(text.contains("thinking_token_budget"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn responses_stream_echoes_numeric_effort() {
+    let base = start(MockMode::Scripted, 0).await;
+    let (status, text) = post(&base, "/v1/responses", json!({"input":"Hello","reasoning":{"effort":"25"},"stream":true})).await;
+    assert_eq!(status, 200, "{text}");
+    let events = sse(&text);
+    let snapshots: Vec<_> = events.iter().filter_map(|(_, v)| v.get("response")).collect();
+    assert!(snapshots.len() >= 2);
+    for response in snapshots {
+        assert_eq!(response["reasoning"]["effort"], 25);
+    }
 }

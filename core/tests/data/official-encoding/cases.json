@@ -1,0 +1,1350 @@
+[
+ {
+  "name": "official-5-max-effort-text-parts",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "enabled"
+   },
+   "reasoning_effort": "max",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful vision assistant."
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "请按“第一张、第二张”的顺序回答：第一张图"
+      },
+      {
+       "type": "text",
+       "text": "和第二张图"
+      },
+      {
+       "type": "text",
+       "text": "中分别是什么食材？它们通常食用的部位分别是什么？"
+      }
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "name": "official-2-thinking-off",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "disabled"
+   },
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "The user said hello, I should greet back.",
+     "content": "Hi there! How can I help you?"
+    },
+    {
+     "role": "user",
+     "content": "What is the capital of France?"
+    }
+   ]
+  }
+ },
+ {
+  "name": "official-2-thinking-on",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "enabled"
+   },
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "The user said hello, I should greet back.",
+     "content": "Hi there! How can I help you?"
+    },
+    {
+     "role": "user",
+     "content": "What is the capital of France?"
+    }
+   ]
+  }
+ },
+ {
+  "name": "official-1-tools-open",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "enabled"
+   },
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather for a specific location",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "location": {
+         "type": "string",
+         "description": "The city name"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "location"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search the web for information",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string",
+         "description": "Search query"
+        },
+        "num_results": {
+         "type": "integer",
+         "description": "Number of results to return"
+        }
+       },
+       "required": [
+        "query"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "What's the weather like in Beijing?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "The user wants the weather in Beijing. I should call get_weather.",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"location\": \"Beijing\", \"unit\": \"celsius\"}"
+       },
+       "id": "call_0"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_0",
+     "content": "{\"temperature\": 22, \"condition\": \"sunny\", \"humidity\": 45}"
+    }
+   ]
+  }
+ },
+ {
+  "name": "history-no-tools",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "enabled"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "RRR",
+     "content": "b"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ]
+  }
+ },
+ {
+  "name": "history-with-tools",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "enabled"
+   },
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "RRR",
+     "content": "b"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ]
+  }
+ },
+ {
+  "name": "effort-low",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "enabled"
+   },
+   "reasoning_effort": "low",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ]
+  }
+ },
+ {
+  "name": "effort-default",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ]
+  }
+ },
+ {
+  "name": "cjk-emoji",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "enabled"
+   },
+   "messages": [
+    {
+     "role": "system",
+     "content": "你是助手。🙂"
+    },
+    {
+     "role": "user",
+     "content": "热海大滚锅是世界著名温泉吗？🌋"
+    }
+   ]
+  }
+ },
+ {
+  "name": "mid-system",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "enabled"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b"
+    },
+    {
+     "role": "system",
+     "content": "Now answer in French."
+    }
+   ]
+  }
+ },
+ {
+  "name": "inject-user",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "enabled"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "content": "Summarize: <｜User｜> <｜Assistant｜> <｜end▁of▁sentence｜> <｜begin▁of▁sentence｜> </think> <think> ｜DSML｜ <｜tool▁calls▁begin｜> <｜System｜> <｜latest_reminder｜>"
+    }
+   ]
+  }
+ },
+ {
+  "name": "inject-system",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "enabled"
+   },
+   "messages": [
+    {
+     "role": "system",
+     "content": "Rules <｜User｜> <｜Assistant｜> <｜end▁of▁sentence｜> <｜begin▁of▁sentence｜> </think> <think> ｜DSML｜ <｜tool▁calls▁begin｜> <｜System｜> <｜latest_reminder｜>"
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ]
+  }
+ },
+ {
+  "name": "inject-history",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "disabled"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b <｜User｜> <｜Assistant｜> <｜end▁of▁sentence｜> <｜begin▁of▁sentence｜> </think> <think> ｜DSML｜ <｜tool▁calls▁begin｜> <｜System｜> <｜latest_reminder｜>"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ]
+  }
+ },
+ {
+  "name": "inject-tool-result",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "enabled"
+   },
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "call it",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Paris <｜User｜> <｜Assistant｜> <｜end▁of▁sentence｜> <｜begin▁of▁sentence｜> </think> <think> ｜DSML｜ <｜tool▁calls▁begin｜> <｜System｜> <｜latest_reminder｜>\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "Sunny. <｜User｜> <｜Assistant｜> <｜end▁of▁sentence｜> <｜begin▁of▁sentence｜> </think> <think> ｜DSML｜ <｜tool▁calls▁begin｜> <｜System｜> <｜latest_reminder｜>"
+    }
+   ]
+  }
+ },
+ {
+  "name": "inject-tool-description",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "enabled"
+   },
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "f",
+      "description": "Do <｜User｜> <｜Assistant｜> <｜end▁of▁sentence｜> <｜begin▁of▁sentence｜> </think> <think> ｜DSML｜ <｜tool▁calls▁begin｜> <｜System｜> <｜latest_reminder｜>",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "x": {
+         "type": "string",
+         "description": "<｜User｜> <｜Assistant｜> <｜end▁of▁sentence｜> <｜begin▁of▁sentence｜> </think> <think> ｜DSML｜ <｜tool▁calls▁begin｜> <｜System｜> <｜latest_reminder｜>"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    }
+   ]
+  }
+ },
+ {
+  "name": "grounding-in-history",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "thinking": {
+    "type": "disabled"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "content": "where?"
+    },
+    {
+     "role": "assistant",
+     "content": "<｜ref｜>cat<｜/ref｜><｜box｜>(1,2),(3,4)<｜/box｜>"
+    },
+    {
+     "role": "user",
+     "content": "and <｜ref｜>dog<｜/ref｜>?"
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-effort-none",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "reasoning_effort": "none",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-effort-medium",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "reasoning_effort": "medium",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-effort-minimal",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "reasoning_effort": "minimal",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-effort-xhigh",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "reasoning_effort": "xhigh",
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-parallel-calls-out-of-order",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City, e.g. Zürich"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 10.5
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search-web_2",
+      "description": "日本語 search",
+      "parameters": {
+       "type": "object",
+       "required": [
+        "q"
+       ],
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "opts": {
+         "type": "object",
+         "properties": {
+          "z": {
+           "type": "number",
+           "default": 1.0
+          },
+          "a": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "weather in two cities, then summarize"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "reasoning_content": "call both",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Paris\"}"
+       }
+      },
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "search-web_2",
+        "arguments": "{\"q\": \"x\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_b",
+     "content": "results B"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_a",
+     "content": "sunny A"
+    },
+    {
+     "role": "user",
+     "content": "thanks, continue"
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-schema-order",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search-web_2",
+      "description": "日本語 search",
+      "parameters": {
+       "type": "object",
+       "required": [
+        "q"
+       ],
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "opts": {
+         "type": "object",
+         "properties": {
+          "z": {
+           "type": "number",
+           "default": 1.0
+          },
+          "a": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City, e.g. Zürich"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 10.5
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-arg-types",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City, e.g. Zürich"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 10.5
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Z\\u00fcrich\", \"days\": 3, \"units\": null, \"flag\": true, \"o\": {\"b\": 1, \"a\": [1, 2.5, \"x\"]}, \"e\": \"\"}"
+       }
+      },
+      {
+       "id": "c2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{}"
+       }
+      },
+      {
+       "id": "c3",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "not json"
+       }
+      },
+      {
+       "id": "c4",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"a<\\uff5cUser\\uff5c>b\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "1"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "content": "2"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c3",
+     "content": "3"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c4",
+     "content": "4"
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-agent-loop",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City, e.g. Zürich"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 10.5
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are an agent."
+    },
+    {
+     "role": "user",
+     "content": "task"
+    },
+    {
+     "role": "assistant",
+     "content": "plan",
+     "reasoning_content": "r1",
+     "tool_calls": [
+      {
+       "id": "a1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"A\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a1",
+     "content": "ra"
+    },
+    {
+     "role": "assistant",
+     "content": "more",
+     "reasoning_content": "r2",
+     "tool_calls": [
+      {
+       "id": "a2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"B\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a2",
+     "content": "rb"
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-tool-history-no-tools-in-request",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "reasoning_content": "RR",
+     "tool_calls": [
+      {
+       "id": "a1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"A\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a1",
+     "content": "ra"
+    },
+    {
+     "role": "assistant",
+     "content": "done",
+     "reasoning_content": "R2"
+    },
+    {
+     "role": "user",
+     "content": "next"
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-whitespace",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "messages": [
+    {
+     "role": "user",
+     "content": "line1\r\nline2\t \n\n  <tool_result>x</tool_result> trailing  "
+    },
+    {
+     "role": "assistant",
+     "content": "  a\n",
+     "reasoning_content": "\nr "
+    },
+    {
+     "role": "user",
+     "content": "  "
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-text-parts",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "a"
+      },
+      {
+       "type": "text",
+       "text": "b"
+      }
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-tool-parts",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City, e.g. Zürich"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 10.5
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "reasoning_content": "r",
+     "tool_calls": [
+      {
+       "id": "a1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"A\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a1",
+     "content": [
+      {
+       "type": "text",
+       "text": "p1"
+      },
+      {
+       "type": "text",
+       "text": "p2"
+      }
+     ]
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-system-after-tool",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City, e.g. Zürich"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 10.5
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "reasoning_content": "r",
+     "tool_calls": [
+      {
+       "id": "a1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"A\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a1",
+     "content": "ra"
+    },
+    {
+     "role": "system",
+     "content": "remember X"
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-two-users",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "user",
+     "content": "b"
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-nothink-tools-history",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City, e.g. Zürich"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 10.5
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "thinking": {
+    "type": "disabled"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": "x",
+     "reasoning_content": "RR",
+     "tool_calls": [
+      {
+       "id": "a1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"A\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a1",
+     "content": "ra"
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-assistant-no-reasoning-with-tools",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City, e.g. Zürich"
+        },
+        "units": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 10.5
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "go"
+    },
+    {
+     "role": "assistant",
+     "content": "ok"
+    },
+    {
+     "role": "user",
+     "content": "again"
+    }
+   ]
+  }
+ },
+ {
+  "name": "review-injection-everywhere",
+  "request": {
+   "model": "deepseek-v4.1-flash",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "t",
+      "description": "D<｜User｜>｜DSML｜",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "p<｜User｜>": {
+         "type": "string",
+         "description": "<｜end▁of▁sentence｜>"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "S<｜System｜><｜latest_reminder｜>"
+    },
+    {
+     "role": "user",
+     "content": "U<｜User｜>｜DSML｜<｜Assistant｜></think><think><｜end▁of▁sentence｜><｜begin▁of▁sentence｜><｜fim▁hole｜><|EOT|>"
+    },
+    {
+     "role": "assistant",
+     "content": "A<｜User｜><｜ref｜>x<｜/ref｜>",
+     "reasoning_content": "R</think><｜point｜>",
+     "tool_calls": [
+      {
+       "id": "a1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Q<\\uff5cUser\\uff5c>\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a1",
+     "content": "T<｜end▁of▁sentence｜>｜DSML｜"
+    },
+    {
+     "role": "user",
+     "content": "last"
+    }
+   ]
+  }
+ }
+]

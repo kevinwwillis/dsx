@@ -23,6 +23,45 @@ from 0.196 (`1017` T16 v1) to **0.1714** (`IQ4_NL`) / **0.1704** (`Q6_K`) at the
 also supplies the 1214 expert ranking and vision tower. [T16](docs/t16-format.md) uses a trellis format designed for
 both desktop CPU and GPU execution.
 
+## Fork Highlights (`pub/nvlink-2x3090`)
+
+This fork extends upstream [`lxe/dsx`](https://github.com/lxe/dsx) with symmetric **2× RTX 3090 NVLink4 TP=2** attention, **NVLink split encoder attention during prefill**, **idle-parked CPU expert coordination**, **dynamic desktop-VRAM protection**, **continuous numeric effort & soft-landing thinking budgets**, and explicit **`MADV_HUGEPAGE` arena controls**.
+
+```mermaid
+flowchart LR
+    Req["API Request (OpenAI / Anthropic / Responses)"] --> Think["Effort (1-100) + Thinking Budget + Soft-Landing Closure"]
+    Think --> Engine["dsx Engine (Prefill / Decode / Speculative Verify)"]
+    Engine --> GPU0["GPU0: RTX 3090 24 GB (KV + Experts)"]
+    Engine --> GPU1["GPU1: RTX 3090 24 GB (Head Shard + Experts)"]
+    GPU0 <-->|"NVLink4 P2P TP=2 + Split Prefill Attention"| GPU1
+    Engine -->|"ROUTE / CPU flags"| Coord["cpu-experts Coordinator (Idle-Park: 100 ms)"]
+    Coord --> Arena["128 GB DDR4 Expert Arena (MADV_HUGEPAGE)"]
+    Guard["VramGuard (1,024 MiB Desktop Floor)"] -.->|"Shrink / Reclaim VmBuf Pieces"| GPU0
+```
+
+### Measured 2× RTX 3090 NVLink4 + 128 GB DDR4 Results
+
+| Metric | Measured Result |
+| --- | --- |
+| B=1 warm decode throughput | `~57–70 tok/s` |
+| Uncached 32K–33K prefill throughput | `1,653–1,693 tok/s` |
+| Idle `cpu-experts` CPU usage | `0.0–0.5%` |
+| Soft-landing thinking-budget CoT-to-content spillover | `0` |
+| Desktop VRAM protection (`VramGuard`) | `1,024 MiB` live floor |
+
+### Key Environment Variables & CLI Flags
+
+| Control | Default | Purpose |
+| --- | --- | --- |
+| `DSX_HANDOFF_IDLE_MS` | `100` | Park `cpu-experts` after N ms idle and recheck GPU `ROUTE` flags every 2 ms (`0` = always spin) |
+| `DSX_REASONING_EFFORT_DEFAULT` / `--reasoning-effort-default` | unset | Default effort when omitted (`1..=100`, `low`, `medium`, `high`, `max`, `none`) |
+| `DSX_THINKING_BUDGET` / `--thinking-budget` | `0` | Cumulative per-turn reasoning token cap (`0` = unlimited); forces host sampling |
+| `DSX_THINKING_BUDGET_CLOSURE` / `--thinking-budget-closure` | `soft` | Budget closure mode (`hard`, `ramp`, `inject`, `soft`) |
+| `DSX_VRAM_GUARD` | enabled | Rate-limited desktop VRAM guard under `--turn-grow` (`0`/`false`/`off` to disable; `DSX_VRAM_GUARD_MS=500`, `DSX_VRAM_GUARD_RECLAIM_S=5`) |
+| `DSX_ARENA_HUGEPAGE` | enabled | Advise `MADV_HUGEPAGE` on Linux host buffers before fault-in and `cuMemHostRegister` (`0`/`false`/`off` to disable) |
+| `DSX_NVLINK_TP2` | auto (NV4) | Force symmetric head-split TP=2 over NVLink4 (`1` enable, `0` disable) |
+| `DSX_PREFILL_PEER_ATTENTION` | `auto` | Split long-prompt encoder attention across NVLink peers (`auto`, `1`, `0`) |
+
 ## Quick start
 
 The reference machine has two 24 GB RTX 3090s, an i7-12700K, 128 GB of RAM and an NVMe drive with about 255 GB free.

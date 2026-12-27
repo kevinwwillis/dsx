@@ -59,7 +59,7 @@ with run-to-run noise in the startup measurement.
 | | |
 |---|---|
 | `--main-gb` | GB of experts on the main GPU; negative = its free VRAM minus that much (default -1.5) |
-| `--aux-gb` | GB of experts on each other GPU; negative = free VRAM minus that much (default -1.0); 0 = main GPU only |
+| `--aux-gb` | GB of experts on each other GPU; negative = free VRAM minus that much (default -0.25); 0 = main GPU only |
 | `--arena-gb` | RAM for the experts the CPU computes and copies of the cached ones |
 | `--rank` | expert hotness order |
 | `--chunk` | prefill tokens per pass (default 4096) |

@@ -5,8 +5,21 @@ use std::path::Path;
 
 /// Discard this process's PTEs for a read-only file mapping. The mapping stays valid; later reads fault the same
 /// bytes back in from the file. The file must not be modified while it is mapped.
+/// Windows: the mapped pages sit in this process's working set; VirtualUnlock on a range that is not locked takes them
+/// out of it, and Windows keeps them on its standby list as file cache (VirtualUnlock then reports ERROR_NOT_LOCKED,
+/// which is expected).
 pub(crate) fn drop_map(m: &Mmap) {
+    #[cfg(unix)]
     let _ = unsafe { m.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+    #[cfg(windows)]
+    unsafe {
+        VirtualUnlock(m.as_ptr() as *const std::ffi::c_void, m.len());
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn VirtualUnlock(addr: *const std::ffi::c_void, size: usize) -> i32;
 }
 
 /// `POSIX_FADV_DONTNEED`: evict clean page-cache pages for a file that is no longer mapped.

@@ -407,6 +407,7 @@ impl DsparkGpu {
     /// Upload the draft stack from the checkpoint directory holding config.json, the index and the mtp.* shards.
     /// `ordinal`: the GPU to put it on (None or the main GPU's: the main GPU)
     pub fn load(gm: &GpuModel, dir: &Path, ordinal: Option<i32>) -> Result<DsparkGpu> {
+        anyhow::ensure!(gm.tp.is_none(), "DSpark incompatible with NVLink TP2");
         let _rb = Rebind(&gm.g);
         let side = match ordinal {
             Some(o) if o != gm.g.ordinal => Some(Side::new(gm, o).with_context(|| format!("DSpark context on GPU{o}"))?),

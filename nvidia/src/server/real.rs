@@ -138,6 +138,7 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
     let pl = Placement { gpu0_gb: args.gpu0_gb, aux_gb: args.gpu1_gb, arena_gb: args.arena_gb, prefill_chunk: args.chunk, rank: args.rank.clone() };
     let vision = args.vision.as_deref().map(VisionWeights::load).transpose()?;
     let mut gm = GpuModel::with_placement_draft(m, -1, args.ctx, pl, dspark_need.unwrap_or(0))?;
+    gm.init_engram_persist()?;
     let spec = match (dspark_need, dspark_dir) {
         (Some(_), Some(dir)) => match crate::gpumodel::DsparkGpu::load(&gm, dir, Some(gm.draft_gpu)) {
             Ok(dg) => {
@@ -164,7 +165,7 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
         _ => None,
     };
     let multi = if args.cache_sessions > 1 {
-        let fingerprint = CacheContextFingerprint::build(&args.model, args.overlay.as_deref(), args.vision.as_deref(), &m.cfg, m.engram.is_some());
+        let fingerprint = CacheContextFingerprint::build(&args.model, args.overlay.as_deref(), args.vision.as_deref(), &m.cfg, m.engram.is_some(), &gm.numerics_ident());
         let budget = (args.session_cache_gb.max(0.0) * 1e9) as usize;
         let anchors = if args.prefix_anchor_tokens == 0 { 0 } else { args.prefix_anchor_tokens };
         tracing::info!(
@@ -192,7 +193,7 @@ pub fn real_engine(args: &RealEngineArgs) -> Result<Box<dyn Engine>> {
 
 /// The image-aware prefix-cache key: every image span position carries the same token id, so key those positions by
 /// the image content. Two different images with identical placeholder ids never produce a false cache hit.
-fn prompt_key(prompt: &[u32], images: &[dsx_core::vision::ImageInput]) -> Vec<u32> {
+pub(crate) fn prompt_key(prompt: &[u32], images: &[dsx_core::vision::ImageInput]) -> Vec<u32> {
     let mut key = prompt.to_vec();
     for im in images {
         if im.start + im.len() > key.len() {
@@ -228,6 +229,8 @@ impl Real {
         let raw_lcp = longest_common_prefix(&key, &self.cached);
         let model_pos = self.gm.pos;
         let decision = choose_prefix_reuse(prompt.len(), self.cached.len(), raw_lcp, model_pos, &self.checkpoints);
+        // tell the client before the prompt is read
+        cached(decision.start);
 
         if raw_lcp < prompt.len().min(self.cached.len()) {
             tracing::info!(first_diff = raw_lcp, new_token_id = key[raw_lcp], cached_token_id = self.cached[raw_lcp], "prefix cache mismatch");
@@ -288,11 +291,16 @@ impl Real {
                 },
             }
         } else {
-            let pb = self.gm.pb.take().expect("prefill buffers");
+            let pb = self.gm.take_prefill_bufs()?;
             let r = self.gm.prefill(&pb, &prompt[decision.start..]);
             self.gm.pb = Some(pb);
             if let (Ok(_), Some((dg, _))) = (&r, self.spec.as_mut()) {
                 dg.observe_prefill(&self.gm)?;
+            }
+            if r.is_ok() && self.gm.reclaim_prefill_active() {
+                if let Err(e) = self.gm.reclaim_prefill_bufs() {
+                    tracing::warn!(error = %e, "prefill buffer reclaim failed");
+                }
             }
             r
         };
@@ -302,19 +310,18 @@ impl Real {
         self.cached = key;
         let prefill = t0.elapsed();
         // DSX_PROFILE_SERVER_V1: per-request counters, no model math changes.
-        let profile = std::env::var_os("DSX_TIMING_LOG").is_some();
+        let profile = crate::gpumodel::env_flag_enabled("DSX_TIMING_LOG");
         let counters0 = profile.then(|| (
             self.gm.cpu_busy_s(), self.gm.cpu_picks(), self.gm.cpu_split_s(),
         ));
         // Snapshot rather than clear: preserve cumulative event profiling for other consumers.
         let events0 = if profile { self.gm.evprof.clone() } else { None };
         let mut profile_steps = 0usize;
-        cached(decision.start);
         let td = Instant::now();
         let mut sampler = Sampler::from_params(p);
         let mut hes = p.hesitation.clone();
         let mut cached_push = |t: u32, _pos: usize| self.cached.push(t);
-        let (fin, _raw, steps) = decode_tokens(&mut self.gm, self.spec.as_mut(), &mut sampler, &mut hes, logits, p.max_new, p.images.is_empty(), emit, &mut cached_push, prompt)?;
+        let (fin, _raw, steps) = decode_tokens(&mut self.gm, self.spec.as_mut(), &mut sampler, &mut hes, p.thinking_budget.clone(), logits, p.max_new, p.images.is_empty(), emit, &mut cached_push, prompt)?;
         profile_steps += if profile { steps } else { 0 };
         self.stats = GenStats { prefill: Some(prefill), decode: Some(td.elapsed()), cached_prompt_tokens: decision.start };
         if let Some((busy0, picks0, split0)) = counters0 {
@@ -366,6 +373,9 @@ impl Engine for Real {
     }
 
     fn generate_reporting(&mut self, prompt: &[u32], p: &GenParams, cached: &mut dyn FnMut(usize), emit: &mut dyn FnMut(u32) -> bool) -> Result<Finish> {
+        if self.gm.is_handoff_poisoned() {
+            anyhow::bail!("engine handoff desynchronized after earlier mid-step failure; restart required");
+        }
         // tiering: a request (its prefill too) is busy time; background copies and warming wait until it is over
         let _busy = crate::tier::global().map(|t| t.busy());
         if self.multi.is_some() {
@@ -376,11 +386,21 @@ impl Engine for Real {
     }
 
     fn idle(&mut self) -> bool {
-        // a failed slice only stops this round of moves (logged); the next request runs as usual
-        self.gm.tier_idle().unwrap_or_else(|e| {
-            eprintln!("tier: pause slice failed: {e:#}");
-            false
+        if self.gm.is_handoff_poisoned() {
+            return false;
+        }
+        // Fatal commit/swap/cancel/sync errors latch poison so `Engine::is_fatal()` trips and
+        // `dsx-server` exits non-zero cleanly instead of continuing on corrupted GPU state.
+        crate::gpumodel::contain_idle_tier_result(self.gm.tier_idle(), |should_poison| {
+            if should_poison {
+                self.gm.poison_handoff();
+            }
+            self.gm.is_handoff_poisoned()
         })
+    }
+
+    fn is_fatal(&self) -> bool {
+        self.gm.is_handoff_poisoned()
     }
 
     fn last_stats(&self) -> GenStats {
@@ -495,7 +515,7 @@ fn prefill_with_anchors(
     let cone = gm.cone();
     let start = gm.pos;
     let final_pos = start + tokens.len();
-    let pb = gm.pb.take().expect("prefill buffers");
+    let pb = gm.take_prefill_bufs()?;
     let mut anchors: Vec<(usize, HostRewindState)> = Vec::new();
     let mut logits: Option<Vec<f32>> = None;
     let mut s0 = 0usize;
@@ -561,8 +581,9 @@ fn multi_request(
     emit: &mut dyn FnMut(u32) -> bool,
 ) -> Result<(Finish, GenStats)> {
     let t0 = Instant::now();
-    // DSpark: if the state below moves (park/restore/rewind/reset), the draft rings no longer describe it
-    let pos_before = gm.pos;
+    // DSpark: if the state below is replaced (park/restore/rewind/reset), the draft rings no longer describe it, even
+    // when the new state has the same length
+    let gen_before = gm.state_gen;
     anyhow::ensure!(!prompt.is_empty(), "empty prompt");
     let key = prompt_key(prompt, &p.images);
     cache.begin_request();
@@ -805,6 +826,9 @@ fn multi_request(
         }
     }
 
+    // usable_start is final here: tell the client before the prompt is read
+    cached(usable_start);
+
     // ---- images: only spans that are not already in the KV cache ----
     gm.images.clear();
     for im in p.images.iter().filter(|im| im.start + im.len() > usable_start) {
@@ -816,7 +840,7 @@ fn multi_request(
     }
 
     if let Some((dg, _)) = spec.as_deref_mut() {
-        if gm.pos != pos_before {
+        if gm.state_gen != gen_before {
             dg.invalidate();
         }
     }
@@ -834,6 +858,11 @@ fn multi_request(
         anchors = a;
         if let Some((dg, _)) = spec.as_deref_mut() {
             dg.observe_prefill(gm)?;
+        }
+        if gm.reclaim_prefill_active() {
+            if let Err(e) = gm.reclaim_prefill_bufs() {
+                tracing::warn!(error = %e, "prefill buffer reclaim failed");
+            }
         }
         l
     };
@@ -900,7 +929,6 @@ fn multi_request(
     }
 
     // ---- decode: raw logits stay separate from the penalized sampling copy ----
-    cached(usable_start);
     let td = Instant::now();
     let mut sampler = Sampler::from_params(p);
     let mut hes = p.hesitation.clone();
@@ -913,7 +941,7 @@ fn multi_request(
             }
         }
     };
-    let (fin, raw, generated) = decode_tokens(gm, spec, &mut sampler, &mut hes, logits, p.max_new, images_empty, emit, &mut push, prompt)?;
+    let (fin, raw, generated) = decode_tokens(gm, spec, &mut sampler, &mut hes, p.thinking_budget.clone(), logits, p.max_new, images_empty, emit, &mut push, prompt)?;
     let live_logits = raw;
     if let Some(sid) = session_id {
         cache.hit(sid);
@@ -1053,6 +1081,7 @@ fn decode_tokens(
     mut spec: Option<&mut (crate::gpumodel::DsparkGpu, crate::spec::SpecControl)>,
     sampler: &mut Sampler,
     hes: &mut Option<super::engine::Hesitation>,
+    mut budget: Option<super::engine::ThinkingBudget>,
     logits: Vec<f32>,
     max_new: usize,
     spec_ok: bool,
@@ -1065,6 +1094,9 @@ fn decode_tokens(
     }
     let mut fin = Finish::Length;
     let mut raw = logits;
+    let mut raw_on_gpu = false;
+    let greedy = (sampler.temperature <= 0.0 || !sampler.temperature.is_finite()) && budget.is_none();
+    let spec_ok = spec_ok && budget.is_none();
     let mut steps = 0usize;
         // DSpark: a token decided by speculative acceptance (a rejected draft's resample) replaces the next sample
         let mut pending: Option<u32> = None;
@@ -1079,27 +1111,21 @@ fn decode_tokens(
                 }
                 wall = Some((now, emitted));
             }
-            // raw model logits stay untouched; the hesitation penalty only mutates this token's sampling copy
-            let penalized = |raw: &Vec<f32>, hes: &Option<_>| -> Option<Vec<f32>> {
-                let h: &super::engine::Hesitation = hes.as_ref()?;
-                let mut sampling = raw.clone();
-                for &i in h.ids.iter() {
-                    if let Some(l) = sampling.get_mut(i as usize) {
-                        *l -= h.lambda;
-                    }
-                }
-                Some(sampling)
-            };
             let tok = match pending.take() {
-                Some(t) => t,
-                None => match penalized(&raw, &*hes) {
-                    Some(s) => sampler.sample(&s),
-                    None => sampler.sample(&raw),
-                },
+                Some(t) => {
+                    if hes.as_ref().is_some_and(|h| t == h.close) {
+                        *hes = None;
+                    }
+                    t
+                }
+                None => {
+                    if raw_on_gpu {
+                        raw = gm.download_logits_checked()?;
+                        raw_on_gpu = false;
+                    }
+                    sampler.sample_turn(&raw, hes, &mut budget)
+                }
             };
-            if hes.as_ref().is_some_and(|h| tok == h.close) {
-                *hes = None;
-            }
             if !emit(tok) {
                 fin = Finish::Cancelled;
                 break;
@@ -1148,12 +1174,19 @@ fn decode_tokens(
                 (d, c, dms, l)
             });
             let Some((d, conf, dms, l)) = drafted else {
-                let ts = Instant::now();
-                raw = gm.step(tok)?;
-                if let Some((dg, ctl)) = spec.as_deref_mut() {
-                    ctl.note_step(ts.elapsed().as_secs_f64() * 1e3);
-                    ctl.note_conf(crate::spec::top_prob(&raw));
-                    dg.observe(&*gm, gm.pos - 1)?;
+                if greedy && hes.is_none() && spec.is_none() && gm.gpu_argmax() {
+                    let next = gm.step_argmax(tok)?;
+                    pending = Some(next);
+                    raw_on_gpu = true;
+                } else {
+                    let ts = Instant::now();
+                    raw = gm.step(tok)?;
+                    raw_on_gpu = false;
+                    if let Some((dg, ctl)) = spec.as_deref_mut() {
+                        ctl.note_step(ts.elapsed().as_secs_f64() * 1e3);
+                        ctl.note_conf(crate::spec::top_prob(&raw));
+                        dg.observe(&*gm, gm.pos - 1)?;
+                    }
                 }
                 steps += 1;
                 push(tok, gm.pos);
@@ -1163,7 +1196,7 @@ fn decode_tokens(
             toks.extend_from_slice(&d[..l]);
             let tv = Instant::now();
             let p0 = gm.pos;
-            let pb = gm.pb.take().expect("prefill buffers");
+            let pb = gm.take_prefill_bufs()?;
             let lv = gm.verify_spec(&pb, &toks);
             gm.pb = Some(pb);
             let lv = lv?;
@@ -1172,7 +1205,7 @@ fn decode_tokens(
             let mut j = 0;
             let mut hes_v = hes.clone();
             while j < l {
-                let (ok, t) = match penalized(&lv[j], &hes_v) {
+                let (ok, t) = match hes_v.as_ref().map(|h| h.penalize(&lv[j])) {
                     Some(s) => sampler.accept_or_resample(&s, d[j]),
                     None => sampler.accept_or_resample(&lv[j], d[j]),
                 };
@@ -1224,10 +1257,14 @@ fn decode_tokens(
             }
             // the logits after the last kept token
             raw = lv[kept].clone();
+            raw_on_gpu = false;
             if stop {
                 break;
             }
         }
+    if raw_on_gpu {
+        raw = gm.download_logits_checked()?;
+    }
     if let Some((dg, ctl)) = spec.as_deref() {
         save_spec_state(dg, ctl);
     }

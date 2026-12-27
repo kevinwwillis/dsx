@@ -12,8 +12,10 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 pub const SWIGLU_LIMIT: f32 = 10.0;
 /// tokens per call (verify batch)
 pub const MAX_TOKENS: usize = 16;
-const RU: usize = 64; // gate/up rows per work unit (4 units per 256-block of h)
-const RD: usize = 64; // down rows per work unit
+const RU: usize = 64; // gate/up bulk rows per work unit (4 units per 256-block of h)
+const RU_TAIL: usize = 16; // gate/up guided-tail rows per work unit (16 units per 256-block of h)
+const RD: usize = 64; // down bulk rows per work unit
+const RD_TAIL: usize = 16; // down guided-tail rows per work unit
 
 /// One expert's weights: gate/up [inter][dim] in `gu`, down [dim][inter] in `dn`, rows contiguous.
 #[derive(Clone, Copy)]
@@ -65,10 +67,13 @@ pub fn expert_forward(e: &ExpertW, dim: usize, x: &[f32], t: usize, w: &[f32], o
 pub struct CpuMoe {
     pub pool: Pool,
     xa: QAct,
+    xa_valid: bool,
+    xa_rot: bool,
     ha: Vec<QAct>,
     h: Vec<Vec<f32>>,
     toks: Vec<Vec<usize>>,
     cnt: Vec<AtomicU32>,
+    exp_ready: Vec<AtomicU32>,
     next: [Padded; 2],
     /// the experts of this call are stored in the Hadamard-rotated basis: rotate x and h before quantizing them
     pub rot: bool,
@@ -167,9 +172,17 @@ struct Job<'a> {
     w: &'a [f32],
     t: usize,
     cnt: &'a [AtomicU32],
+    exp_ready: &'a [AtomicU32],
     next: &'a [Padded; 2],
     out: *mut f32,
     rot: bool,
+    reuse_x: bool,
+    gu_bulk_rows: usize,
+    gu_nbulk: usize,
+    gu_ntail: usize,
+    dn_bulk_rows: usize,
+    dn_nbulk: usize,
+    dn_ntail: usize,
 }
 unsafe impl Sync for Job<'_> {}
 
@@ -178,10 +191,13 @@ impl CpuMoe {
         CpuMoe {
             pool,
             xa: QAct::default(),
+            xa_valid: false,
+            xa_rot: false,
             ha: vec![],
             h: vec![],
             toks: vec![],
             cnt: vec![],
+            exp_ready: vec![],
             next: Default::default(),
             rot: false,
             t16: T16Scratch::default(),
@@ -191,18 +207,37 @@ impl CpuMoe {
 
     /// x [t][dim]; w [expert][t] routing weights (0 = token not routed there); out [t][dim] +=.
     pub fn forward(&mut self, ex: &[ExpertW], dim: usize, x: &[f32], t: usize, w: &[f32], out: &mut [f32]) {
+        self.forward_reuse(ex, dim, x, t, w, out, false);
+    }
+
+    /// Like `forward`, but when `reuse_x` is true and the cached quantized `xa` from the previous call already matches
+    /// `(t, dim, rot)` and has every needed input layout for `ex`, skips re-quantizing `x` and its barrier (used for
+    /// deferred CPU experts right after the same layer's immediate CPU experts).
+    pub fn forward_reuse(&mut self, ex: &[ExpertW], dim: usize, x: &[f32], t: usize, w: &[f32], out: &mut [f32], reuse_x: bool) {
         assert!(t <= MAX_TOKENS && x.len() == t * dim && w.len() == ex.len() * t && out.len() == t * dim);
         if ex.is_empty() {
+            self.xa_valid = false;
             return;
         }
         let inter = ex[0].inter(dim);
         assert!(inter % QK == 0 && dim % RD == 0);
         let ne = ex.len();
         if crate::t16::k2(ex[0].gu).is_some() {
+            self.xa_valid = false;
             return self.forward_t16(ex, dim, inter, x, t, w, out);
         }
-        let gu: Vec<GType> = ex.iter().map(|e| e.gu).collect();
-        self.xa.reset(t, dim, &gu);
+        let can_reuse = reuse_x
+            && self.xa_valid
+            && self.xa.t == t
+            && self.xa.n == dim
+            && self.xa_rot == self.rot
+            && ex.iter().all(|e| self.xa.has(e.gu));
+        if !can_reuse {
+            let gu: Vec<GType> = ex.iter().map(|e| e.gu).collect();
+            self.xa.reset(t, dim, &gu);
+            self.xa_valid = true;
+            self.xa_rot = self.rot;
+        }
         self.toks.resize_with(ne, Vec::new);
         self.ha.resize_with(ne, QAct::default);
         self.h.resize_with(ne, Vec::new);
@@ -221,9 +256,19 @@ impl CpuMoe {
         for c in &self.cnt[..ne * nb] {
             c.store(0, Relaxed);
         }
+        self.exp_ready.resize_with(ne, || AtomicU32::new(0));
+        for r in &self.exp_ready[..ne] {
+            r.store(0, Relaxed);
+        }
         for n in &self.next {
             n.0.store(0, Relaxed);
         }
+        let th = self.pool.threads();
+        let gu_total = ne * inter;
+        let gu_tail = if th <= 1 { 0 } else { ((2 * th * RU_TAIL).div_ceil(RU) * RU).min(gu_total) };
+        let gu_bulk_rows = gu_total - gu_tail;
+        let dn_tail = if th <= 1 { 0 } else { ((2 * th * RD_TAIL).div_ceil(RD) * RD).min(dim) };
+        let dn_bulk_rows = dim - dn_tail;
         let job = Job {
             ex,
             dim,
@@ -238,9 +283,17 @@ impl CpuMoe {
             w,
             t,
             cnt: &self.cnt,
+            exp_ready: &self.exp_ready,
             next: &self.next,
             out: out.as_mut_ptr(),
             rot: self.rot,
+            reuse_x: can_reuse,
+            gu_bulk_rows,
+            gu_nbulk: gu_bulk_rows / RU,
+            gu_ntail: gu_tail / RU_TAIL,
+            dn_bulk_rows,
+            dn_nbulk: dn_bulk_rows / RD,
+            dn_ntail: dn_tail / RD_TAIL,
         };
         self.pool.run(&|c: &Ctx| job.work(c));
     }
@@ -438,49 +491,57 @@ impl CpuMoe {
 impl Job<'_> {
     fn work(&self, c: &Ctx) {
         let (dim, inter) = (self.dim, self.inter);
-        let upe = inter / RU; // units per expert
         let ne = self.ex.len();
+        let nb = inter / QK;
         let mut g = [0f32; MAX_TOKENS * RU];
         let mut u = [0f32; MAX_TOKENS * RU];
-        // x quantized in parallel, block i by worker i % n
-        let xb = dim / QK;
-        let mut rb = [0f32; QK];
-        for i in (c.id..self.t * xb).step_by(c.n) {
-            let blk = &self.x[i * QK..(i + 1) * QK];
-            let src: &[f32] = if self.rot {
-                rb.copy_from_slice(blk);
-                fwht_blocks(&mut rb);
-                &rb
-            } else {
-                blk
-            };
-            unsafe { self.xa_raw.quantize_block(i / xb, i % xb, src) };
+        if !self.reuse_x {
+            // x quantized in parallel, block i by worker i % n
+            let xb = dim / QK;
+            let mut rb = [0f32; QK];
+            for i in (c.id..self.t * xb).step_by(c.n) {
+                let blk = &self.x[i * QK..(i + 1) * QK];
+                let src: &[f32] = if self.rot {
+                    rb.copy_from_slice(blk);
+                    fwht_blocks(&mut rb);
+                    &rb
+                } else {
+                    blk
+                };
+                unsafe { self.xa_raw.quantize_block(i / xb, i % xb, src) };
+            }
+            c.barrier();
         }
-        c.barrier();
         let xa = unsafe { &*self.xa };
+        let gu_units = self.gu_nbulk + self.gu_ntail;
         loop {
             let i = self.next[0].0.fetch_add(1, Relaxed);
-            if i >= ne * upe {
+            if i >= gu_units {
                 break;
             }
-            let (e, r0) = (i / upe, i % upe * RU);
+            let (g_row, nrows) = if i < self.gu_nbulk {
+                (i * RU, RU)
+            } else {
+                (self.gu_bulk_rows + (i - self.gu_nbulk) * RU_TAIL, RU_TAIL)
+            };
+            let (e, r0) = (g_row / inter, g_row % inter);
             let (ex, tk) = (&self.ex[e], &self.toks[e]);
             if tk.is_empty() {
                 continue;
             }
             let rb = ex.gu.row_bytes(dim);
-            let rows = r0 * rb..(r0 + RU) * rb;
-            dot_rows_sel(ex.gu, &ex.gate[rows.clone()], dim, xa, tk, &mut g, RU);
-            dot_rows_sel(ex.gu, &ex.up[rows], dim, xa, tk, &mut u, RU);
+            let rows = r0 * rb..(r0 + nrows) * rb;
+            dot_rows_sel(ex.gu, &ex.gate[rows.clone()], dim, xa, tk, &mut g, nrows);
+            dot_rows_sel(ex.gu, &ex.up[rows], dim, xa, tk, &mut u, nrows);
             let h = self.h[e];
             for (j, &tok) in tk.iter().enumerate() {
                 let wt = self.w[e * self.t + tok];
-                for k in 0..RU {
-                    unsafe { *h.add(j * inter + r0 + k) = swiglu(g[j * RU + k], u[j * RU + k], wt) };
+                for k in 0..nrows {
+                    unsafe { *h.add(j * inter + r0 + k) = swiglu(g[j * nrows + k], u[j * nrows + k], wt) };
                 }
             }
             let b = r0 / QK;
-            if self.cnt[e * (inter / QK) + b].fetch_add(1, AcqRel) as usize == QK / RU - 1 {
+            if self.cnt[e * nb + b].fetch_add(nrows as u32, AcqRel) + nrows as u32 == QK as u32 {
                 for j in 0..tk.len() {
                     unsafe {
                         let hb = std::slice::from_raw_parts_mut(h.add(j * inter + b * QK), QK);
@@ -490,36 +551,47 @@ impl Job<'_> {
                         self.ha_raw[e].quantize_block(j, b, hb);
                     }
                 }
+                self.exp_ready[e].fetch_add(1, Release);
             }
         }
-        c.barrier();
+        // Piped down: no global barrier after gate/up. Every gate/up unit has been claimed before any worker enters
+        // down, so waiting per-expert on `exp_ready[e] == nb` lets early finishers run `down` on already-finished
+        // earlier experts while stragglers finish the last tail units.
         let ha = unsafe { std::slice::from_raw_parts(self.ha, ne) };
         let y = &mut g;
+        let dn_units = self.dn_nbulk + self.dn_ntail;
+        let all: [usize; MAX_TOKENS] = std::array::from_fn(|j| j);
         loop {
             let i = self.next[1].0.fetch_add(1, Relaxed);
-            if i >= dim / RD {
+            if i >= dn_units {
                 break;
             }
-            let r0 = i * RD;
+            let (r0, rd) = if i < self.dn_nbulk {
+                (i * RD, RD)
+            } else {
+                (self.dn_bulk_rows + (i - self.dn_nbulk) * RD_TAIL, RD_TAIL)
+            };
             for (e, ex) in self.ex.iter().enumerate() {
                 let tk = &self.toks[e];
                 if tk.is_empty() {
                     continue;
                 }
+                while self.exp_ready[e].load(Acquire) < nb as u32 {
+                    std::hint::spin_loop();
+                }
                 let rb = ex.dn.row_bytes(inter);
-                let all: [usize; MAX_TOKENS] = std::array::from_fn(|j| j);
                 dot_rows_sel(
                     ex.dn,
-                    &ex.down[r0 * rb..(r0 + RD) * rb],
+                    &ex.down[r0 * rb..(r0 + rd) * rb],
                     inter,
                     &ha[e],
                     &all[..tk.len()],
                     y,
-                    RD,
+                    rd,
                 );
                 for (j, &tok) in tk.iter().enumerate() {
-                    for k in 0..RD {
-                        unsafe { *self.out.add(tok * dim + r0 + k) += y[j * RD + k] };
+                    for k in 0..rd {
+                        unsafe { *self.out.add(tok * dim + r0 + k) += y[j * rd + k] };
                     }
                 }
             }
@@ -930,6 +1002,124 @@ mod tests {
                 let mut got = vec![0f32; t * dim];
                 moe.forward(&ew, dim, &x, t, &w, &mut got);
                 assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{sched:?}, t {t} ne {ne}: differs from the barrier schedule");
+            }
+        }
+    }
+
+    /// Immediate + deferred CPU calls with `forward_reuse(..., true)` must be bit-identical to two independent
+    /// `forward` calls on IQ1_S / IQ2_XXS experts (both unrotated and Hadamard-rotated), genuinely skip `x`
+    /// quantization when layouts match, and automatically re-quantize when `rot` or required layouts change.
+    #[test]
+    fn forward_reuse_matches_fresh_and_handles_fallback() {
+        let mut rng = Rng(0x2026_1216_a5a5);
+        let mk = |gu: GType, dn: GType, rng: &mut Rng| Ex {
+            gu,
+            dn,
+            gate: rand_rows(gu, INTER, DIM, rng),
+            up: rand_rows(gu, INTER, DIM, rng),
+            down: rand_rows(dn, DIM, INTER, rng),
+        };
+        let imm_ex = [mk(GType::Iq1S, GType::Iq2Xxs, &mut rng), mk(GType::Iq2Xxs, GType::Iq1S, &mut rng)];
+        let def_ex = [mk(GType::Iq1S, GType::Iq1S, &mut rng), mk(GType::Iq2Xxs, GType::Iq2Xxs, &mut rng)];
+        let q2_ex = [mk(GType::Q2_0, GType::Iq2Xxs, &mut rng)];
+        let imm: Vec<ExpertW> = imm_ex.iter().map(|e| e.w()).collect();
+        let def: Vec<ExpertW> = def_ex.iter().map(|e| e.w()).collect();
+        let q2: Vec<ExpertW> = q2_ex.iter().map(|e| e.w()).collect();
+
+        let mut cm = CpuMoe::new(Pool::new(&(0..14).collect::<Vec<_>>(), Duration::from_millis(2)));
+        let mut cm_ref = CpuMoe::new(Pool::new(&[0], Duration::from_millis(2)));
+
+        for rot in [false, true] {
+            cm.rot = rot;
+            cm_ref.rot = rot;
+            let x: Vec<f32> = (0..DIM).map(|_| rng.normal()).collect();
+            let w_imm = [0.6f32, 0.4];
+            let w_def = [0.25f32, 0.15];
+
+            let mut out_imm = vec![0f32; DIM];
+            let mut want_imm = vec![0f32; DIM];
+            cm.forward(&imm, DIM, &x, 1, &w_imm, &mut out_imm);
+            cm_ref.forward(&imm, DIM, &x, 1, &w_imm, &mut want_imm);
+            assert!(out_imm.iter().zip(&want_imm).all(|(a, b)| a.to_bits() == b.to_bits()), "rot={rot}: immediate 14T vs 1T");
+
+            let mut out_def = vec![0f32; DIM];
+            let mut want_def = vec![0f32; DIM];
+            cm.forward_reuse(&def, DIM, &x, 1, &w_def, &mut out_def, true);
+            cm_ref.forward(&def, DIM, &x, 1, &w_def, &mut want_def);
+            assert!(out_def.iter().zip(&want_def).all(|(a, b)| a.to_bits() == b.to_bits()), "rot={rot}: deferred reuse vs fresh");
+
+            // Passing a distinct `x_other` with `reuse_x = true` still uses the cached quantized `xa` from `x`,
+            // proving quantization was genuinely skipped.
+            let x_other = vec![0f32; DIM];
+            let mut out_cached = vec![0f32; DIM];
+            cm.forward_reuse(&def, DIM, &x_other, 1, &w_def, &mut out_cached, true);
+            assert!(out_cached.iter().zip(&want_def).all(|(a, b)| a.to_bits() == b.to_bits()), "rot={rot}: reuse_x did not skip quantization");
+
+            // Empty-expert forward must invalidate the cached `xa` so a subsequent `reuse_x = true`
+            // call re-quantizes its new input instead of reusing stale activations.
+            let x_fresh: Vec<f32> = (0..DIM).map(|_| rng.normal()).collect();
+            let mut out_empty = vec![0f32; DIM];
+            cm.forward(&[], DIM, &x_fresh, 1, &[], &mut out_empty);
+            let mut out_after_empty = vec![0f32; DIM];
+            let mut want_after_empty = vec![0f32; DIM];
+            cm.forward_reuse(&def, DIM, &x_fresh, 1, &w_def, &mut out_after_empty, true);
+            cm_ref.forward(&def, DIM, &x_fresh, 1, &w_def, &mut want_after_empty);
+            assert!(
+                out_after_empty.iter().zip(&want_after_empty).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "rot={rot}: empty forward failed to invalidate cached xa"
+            );
+
+            // Layout fallback: deferred expert needs Q2_0 layout not built for IQ1_S/IQ2_XXS -> must re-quantize `x`.
+            let mut out_q2 = vec![0f32; DIM];
+            let mut want_q2 = vec![0f32; DIM];
+            cm.forward_reuse(&q2, DIM, &x, 1, &[0.5], &mut out_q2, true);
+            cm_ref.forward(&q2, DIM, &x, 1, &[0.5], &mut want_q2);
+            assert!(out_q2.iter().zip(&want_q2).all(|(a, b)| a.to_bits() == b.to_bits()), "rot={rot}: layout fallback");
+        }
+    }
+
+    /// Guided-tail gate/up + barrier-free piped down across 14 threads must match 1-thread bit-for-bit for 1..=6
+    /// IQ1_S/IQ2_XXS experts (including sparse/empty experts).
+    #[test]
+    fn piped_guided_schedule_bit_exact_vs_1t() {
+        let mut rng = Rng(0x7777_4321_9999);
+        let exs: Vec<Ex> = (0..6)
+            .map(|i| {
+                let (gu, dn) = if i % 2 == 0 { (GType::Iq1S, GType::Iq2Xxs) } else { (GType::Iq2Xxs, GType::Iq1S) };
+                Ex {
+                    gu,
+                    dn,
+                    gate: rand_rows(gu, INTER, DIM, &mut rng),
+                    up: rand_rows(gu, INTER, DIM, &mut rng),
+                    down: rand_rows(dn, DIM, INTER, &mut rng),
+                }
+            })
+            .collect();
+        let ew: Vec<ExpertW> = exs.iter().map(|e| e.w()).collect();
+        let mut moe14 = CpuMoe::new(Pool::new(&(0..14).collect::<Vec<_>>(), Duration::from_millis(2)));
+        let mut moe1 = CpuMoe::new(Pool::new(&[0], Duration::from_millis(2)));
+        for &ne in &[1usize, 2, 3, 6] {
+            for &t in &[1usize, 3] {
+                let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
+                let mut w = vec![0f32; ne * t];
+                for e in 0..ne {
+                    for j in 0..t {
+                        // Make expert 1 empty when ne == 3, t == 1 to exercise sparse skipping in piped down.
+                        if !(ne == 3 && e == 1) && (e + j) % 4 != 3 {
+                            w[e * t + j] = 0.2 + 0.1 * ((e * 3 + j) % 5) as f32;
+                        }
+                    }
+                }
+                let mut want = vec![0.25f32; t * DIM];
+                moe1.forward(&ew[..ne], DIM, &x, t, &w, &mut want);
+                for rep in 0..5 {
+                    let mut got = vec![0.25f32; t * DIM];
+                    moe14.forward(&ew[..ne], DIM, &x, t, &w, &mut got);
+                    assert!(
+                        got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "ne={ne} t={t} rep={rep}: 14T piped schedule differs from 1T"
+                    );
+                }
             }
         }
     }

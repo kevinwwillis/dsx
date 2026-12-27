@@ -25,11 +25,15 @@ pub struct MockEngine {
     pub mode: MockMode,
     /// sleep per token (cancellation tests, eyeballing streams)
     pub delay: Duration,
+    /// report this many prompt tokens as served from a cache (Engine::generate_reporting); None: the default (0)
+    pub cached: Option<usize>,
+    /// fail every generate with an error after this many tokens (error-path tests)
+    pub fail_after: Option<usize>,
 }
 
 impl MockEngine {
     pub fn new(tok: Arc<Tokenizer>, mode: MockMode) -> Self {
-        Self { tok, mode, delay: Duration::ZERO }
+        Self { tok, mode, delay: Duration::ZERO, cached: None, fail_after: None }
     }
 
     /// The reply text the scripted mock produces for a rendered prompt (special tokens included).
@@ -80,6 +84,11 @@ fn first_tool(prompt: &str) -> Option<(String, Vec<String>)> {
 }
 
 impl Engine for MockEngine {
+    fn generate_reporting(&mut self, prompt: &[u32], p: &GenParams, cached: &mut dyn FnMut(usize), emit: &mut dyn FnMut(u32) -> bool) -> Result<Finish> {
+        cached(self.cached.unwrap_or(0));
+        self.generate(prompt, p, emit)
+    }
+
     fn generate(&mut self, prompt: &[u32], _p: &GenParams, emit: &mut dyn FnMut(u32) -> bool) -> Result<Finish> {
         let reply: Vec<u32> = match self.mode {
             MockMode::Echo => prompt.to_vec(),
@@ -89,7 +98,10 @@ impl Engine for MockEngine {
                 self.tok.encode(reply, false).map_err(|e| anyhow!("{e}"))?.get_ids().to_vec()
             }
         };
-        for t in reply {
+        for (i, t) in reply.into_iter().enumerate() {
+            if self.fail_after == Some(i) {
+                return Err(anyhow!("mock engine failure"));
+            }
             if !self.delay.is_zero() {
                 std::thread::sleep(self.delay);
             }

@@ -23,7 +23,7 @@ struct Args {
     arena_gb: f64,
     #[arg(long, default_value_t=-1.5, allow_negative_numbers=true)]
     main_gb: f64,
-    #[arg(long, default_value_t=-1., allow_negative_numbers=true)]
+    #[arg(long, default_value_t=-0.25, allow_negative_numbers=true)]
     aux_gb: f64,
     #[arg(long, default_value_t = 3)]
     rounds: usize,
@@ -63,7 +63,7 @@ fn main() -> Result<()> {
             rank: Some(a.rank),
         },
     )?;
-    let pb = gm.pb.take().expect("prefill buffers");
+    let pb = gm.take_prefill_bufs()?;
     let mut elapsed = 0.;
     for round in 0..a.rounds {
         gm.reset();

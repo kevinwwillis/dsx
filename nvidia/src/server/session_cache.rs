@@ -47,6 +47,7 @@ impl CacheContextFingerprint {
         vision_path: Option<&Path>,
         cfg: &Config,
         has_engram: bool,
+        resolved: &str,
     ) -> Self {
         let mut model = fnv(b"dsx-model-v1");
         fnv_bytes(&mut model, model_path.to_string_lossy().as_bytes());
@@ -93,6 +94,9 @@ impl CacheContextFingerprint {
             v
         });
         let mut numerics = fnv(b"dsx-numerics-v1");
+        // per-GPU switches and resolved Q6_K mode (DSX_NOFMA, DSX_T16_SPLIT, DSX_Q6_FAST, DSX_Q6_EXACT, DSX_FUSE2):
+        // GpuModel::numerics_ident
+        fnv_bytes(&mut numerics, resolved.as_bytes());
         // options that change model outputs/state; deliberately not profiling, logging, expert placement or
         // performance-only fusions (their math is exact), so changing speed knobs never invalidates a cached lineage
         for name in [
@@ -697,5 +701,94 @@ impl SessionCache {
             .saturating_add(growth)
             .saturating_add(extra_heap)
             <= self.arena.budget_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn dummy_config() -> Config {
+        Config {
+            vocab: 1024,
+            dim: 256,
+            inter: 512,
+            n_layers: 4,
+            n_heads: 4,
+            head_dim: 64,
+            rope_dim: 32,
+            q_lora: 0,
+            o_lora: 0,
+            o_groups: 0,
+            n_experts: 8,
+            top_k: 2,
+            window: 64,
+            idx_heads: 2,
+            idx_dim: 32,
+            idx_topk: 16,
+            cand_layer: 1,
+            cand_blocks: 4,
+            cand_block: 16,
+            hc: 4,
+            sinkhorn_iters: 2,
+            hc_eps: 1e-6,
+            eps: 1e-6,
+            swiglu_limit: 0.0,
+            route_scale: 1.0,
+            rope_theta: 10000.0,
+            compress_rope_theta: 10000.0,
+            rope_factor: 1.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            original_seq_len: 4096,
+            compress_ratios: vec![0; 4],
+            kv_sources: vec![0, 1, 2, 3],
+            index_sources: vec![0, 1, 2, 3],
+            engram_layers: vec![1],
+            engram_rows: vec![128],
+            engram_heads: 2,
+            engram_dim: 64,
+            engram_ngram: 2,
+            engram_pad: 0,
+            engram_token_map: vec![0; 1024],
+            engram_primes: vec![],
+            engram_multipliers: vec![],
+            dspark_targets: vec![],
+            expert_rot: vec![false; 4],
+        }
+    }
+
+    #[test]
+    fn fingerprint_rejects_session_when_q6_numerics_ident_changes() {
+        let cfg = dummy_config();
+        let gpus = [(0, false, (2, 1))];
+        let model_path = Path::new("/nonexistent/test-model.gguf");
+        let build_fp = |q6_fast, q6_exact, fuse2| {
+            let ident = crate::gpumodel::format_numerics_ident(&gpus, q6_fast, q6_exact, fuse2);
+            CacheContextFingerprint::build(model_path, None, None, &cfg, true, &ident)
+        };
+
+        let fp_fast_fused = build_fp(true, false, true);
+        let fp_fast_sep = build_fp(true, false, false);
+        let fp_exact_fused = build_fp(true, true, true);
+        let fp_exact_sep = build_fp(true, true, false);
+        let fp_legacy = build_fp(false, false, true);
+
+        let all = [&fp_fast_fused, &fp_fast_sep, &fp_exact_fused, &fp_exact_sep, &fp_legacy];
+        let unique_nums: HashSet<u64> = all.iter().map(|f| f.numerics).collect();
+        let unique_desc: HashSet<String> = all.iter().map(|f| f.describe()).collect();
+        assert_eq!(unique_nums.len(), 5, "all 5 Q6 numerical regimes must produce distinct numerics hashes");
+        assert_eq!(unique_desc.len(), 5, "all 5 Q6 numerical regimes must produce distinct describe() strings");
+
+        // A session created under default (fast+fused) does not match any other Q6 regime's fingerprint.
+        let arena = HostCacheArena::heap(1 << 20, 1 << 16);
+        let mut cache = SessionCache::new(fp_fast_fused.clone(), 4, arena, 0, 2, 2);
+        let sid = cache.create_session(vec![1, 2, 3], 3);
+        let entry = cache.session(sid).unwrap();
+        assert_eq!(entry.ctx, fp_fast_fused);
+        for other in [&fp_fast_sep, &fp_exact_fused, &fp_exact_sep, &fp_legacy] {
+            assert_ne!(entry.ctx, *other, "session ctx must reject mismatched Q6 numerics");
+        }
     }
 }

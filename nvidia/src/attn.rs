@@ -27,9 +27,13 @@ pub struct SparseAttnTc {
 impl SparseAttnTc {
     /// looks the kernels up and raises their dynamic smem limit (once per Gpu)
     pub fn new(g: &Gpu) -> Result<Self> {
+        Self::with_cache(g, false)
+    }
+
+    pub fn with_cache(g: &Gpu, packed: bool) -> Result<Self> {
         let (k, kf) = (
-            g.kernel("sparse_attn_tc")?,
-            g.kernel("sparse_attn_tc_fast")?,
+            g.kernel(if packed { "sparse_attn_tc_fp4" } else { "sparse_attn_tc" })?,
+            g.kernel(if packed { "sparse_attn_tc_fast_fp4" } else { "sparse_attn_tc_fast" })?,
         );
         // Volta: the mma kernels do not exist (dsx.cu traps on them), and its 96 KB dynamic-smem ceiling is below
         // MAX_SMEM, so no limit raise. launch() sends every call to `sparse_attn`.
@@ -37,7 +41,7 @@ impl SparseAttnTc {
             return Ok(SparseAttnTc {
                 k,
                 kf,
-                serial: Some(g.kernel("sparse_attn")?),
+                serial: Some(g.kernel(if packed { "sparse_attn_fp4" } else { "sparse_attn" })?),
                 fast: false,
             });
         }

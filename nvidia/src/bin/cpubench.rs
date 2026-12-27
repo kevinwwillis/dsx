@@ -223,7 +223,7 @@ fn small_bench(nexp: usize, rng: &mut Rng) {
     use dsx::cpu::moe::t16prof::{CALL, MARKS, T, on};
     use std::sync::atomic::Ordering::Relaxed;
     use GType::*;
-    dsx::cpu::pool::pin_to(dsx::cpu::pool::WORKER_CPU);
+    dsx::cpu::pool::pin_to(*dsx::cpu::pool::WORKER_CPU);
     let nes: Vec<usize> = std::env::var("CPUB_NE").unwrap_or("1,2,3,4,6".into()).split(',').filter_map(|v| v.trim().parse().ok()).collect();
     let calls: usize = std::env::var("CPUB_CALLS").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
     let th: usize = std::env::var("CPUB_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(14);

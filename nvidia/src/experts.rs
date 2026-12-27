@@ -4,17 +4,18 @@
 //! mma, int8 activations, up to 8 tokens per weight read); DSX_OLD_MOE=1 keeps the GGUF blocks and moe_gu / moe_down.
 
 use crate::gguf::GType;
-use crate::gpu::{Arg, Buf, Event, Gpu, Kernel};
+use crate::gpu::{Arg, Buf, Event, Gpu, Kernel, VmBuf};
 use crate::model::Model;
 use anyhow::{Result, bail};
 use std::collections::HashMap;
 
-struct Slot {
-    gate: u64,
-    up: u64,
-    down: u64,
-    gu: GType,
-    dn: GType,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Slot {
+    pub(crate) gate: u64,
+    pub(crate) up: u64,
+    pub(crate) down: u64,
+    pub(crate) gu: GType,
+    pub(crate) dn: GType,
 }
 
 /// One expert's GGUF matrices: gate/up [inter][dim] in type `gu`, down [dim][inter] in `dn`.
@@ -57,6 +58,7 @@ struct Fast {
     xq: Buf,
     xd: Buf,
     xs: Buf,
+    aux_in: Buf,
     h: Buf,
     hq: Buf,
     hd: Buf,
@@ -66,8 +68,31 @@ struct Fast {
     cnt: Buf,
 }
 
+// A specialized launch must be valid for every possible resident pick.
+// Intersect on insertion, including adaptive swaps and chunk refills. A
+// formerly mixed layer may conservatively stay generic after eviction.
+#[derive(Clone, Copy, Default)]
+struct RoutedTypes {
+    seen: bool,
+    gu_iq1: bool,
+    down_iq1: bool,
+    down_iq2: bool,
+}
+
+impl RoutedTypes {
+    fn include(&mut self, gu: GType, dn: GType) {
+        self.gu_iq1 = (!self.seen || self.gu_iq1) && gu == GType::Iq1S;
+        self.down_iq1 = (!self.seen || self.down_iq1) && dn == GType::Iq1S;
+        self.down_iq2 = (!self.seen || self.down_iq2) && dn == GType::Iq2Xxs;
+        self.seen = true;
+    }
+}
+
 pub struct GpuExperts {
-    buf: Buf,
+    routed: Vec<RoutedTypes>,
+    dp4a: bool,
+    /// the store: one reserved range, backed in chunks that can be given back (`release_chunk` / `fill_chunk`)
+    buf: VmBuf,
     /// device residency table [layers][E] of ExpSlot (offsets into `buf`, ~0 = not here), for moe_gu / moe_down
     tab: Buf,
     pub sel: Buf,
@@ -103,6 +128,7 @@ pub struct GpuExperts {
 
 /// An expert replacing a same-type victim in place: its raw matrices go to a staging buffer and are repacked into the
 /// victim's slot on the side stream; it becomes resident (table entry, `slots`) only at commit, between tokens.
+#[derive(Clone, Copy, Debug)]
 struct Pending {
     l: usize,
     e: usize,
@@ -110,18 +136,361 @@ struct Pending {
     stage: usize,
 }
 
+/// Structured failure from `GpuExperts::begin_swap` (B5-R1 / B4/B5-R2), telling callers whether
+/// side-stream DMA was submitted, whether the victim was already evicted, whether the caller's
+/// pinned source buffer must be quarantined, and whether GPU/swap state is fatally poisoned.
+#[derive(Debug)]
+pub struct SwapErr {
+    pub err: anyhow::Error,
+    /// True once any side-stream copy or kernel was submitted during `begin_swap`.
+    pub side_submitted: bool,
+    /// `Some(victim)` if `victim` was already invalidated/removed from `slots` before failing.
+    pub evicted_victim: Option<(usize, usize)>,
+    /// True when the caller MUST NOT release/overwrite its pinned source buffer.
+    pub must_quarantine_source: bool,
+    /// True when swap/GPU state is unrecoverably poisoned and callers must stop tiering and latch
+    /// `poison_handoff()`.
+    pub fatal_poison: bool,
+}
+
+/// Outcome of `commit_ready_detailed`: preserves any experts committed before a mid-batch failure
+/// so callers never drop ownership updates *and* never swallow the error.
+pub struct CommitResult {
+    pub committed: Vec<(usize, usize)>,
+    pub err: Option<anyhow::Error>,
+}
+
+/// Backend operations used by `SwapMachine` (implemented by `&Gpu` in production and fault-injecting
+/// mocks in offline unit tests).
+pub(crate) trait SwapOps<E: Copy> {
+    fn record(&mut self, e: E, side: bool) -> Result<()>;
+    fn wait(&mut self, e: E, side: bool) -> Result<()>;
+    fn htod_side(&mut self, dst: u64, src: &[u8]) -> Result<()>;
+    fn write_entry(&mut self, l: usize, e: usize, sl: Option<&Slot>) -> Result<()>;
+    fn repack_side(&mut self, ty: GType, src: u64, dst: u64, rows: usize, k: usize) -> Result<()>;
+    fn side_sync(&mut self) -> Result<()>;
+    fn done(&mut self, e: E) -> Result<bool>;
+}
+
+/// Pure swap state machine backing `GpuExperts`: tracks free staging slots, in-flight `Pending`
+/// replacements, `side_dirty` (unsynchronized side-stream submissions), and fatal poison.
+pub(crate) struct SwapMachine<E: Copy> {
+    /// (stage device ptr, stage capacity bytes, completion event) per staging slot
+    stage_meta: Vec<(u64, usize, E)>,
+    free: Vec<usize>,
+    pending: Vec<Pending>,
+    after_main: E,
+    /// Set whenever any side-stream work is submitted; cleared ONLY after a verified `side_sync()`.
+    side_dirty: bool,
+    /// Set after any unrecoverable swap/cancel/commit failure; prevents future swaps or commits.
+    poisoned: bool,
+}
+
+impl<E: Copy> SwapMachine<E> {
+    pub(crate) fn new(stage_meta: Vec<(u64, usize, E)>, after_main: E) -> Self {
+        let n = stage_meta.len();
+        Self {
+            stage_meta,
+            free: (0..n).rev().collect(),
+            pending: vec![],
+            after_main,
+            side_dirty: false,
+            poisoned: false,
+        }
+    }
+
+    pub(crate) fn pending(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.pending.iter().map(|p| (p.l, p.e))
+    }
+
+    pub(crate) fn is_pending(&self, l: usize, e: usize) -> bool {
+        self.pending.iter().any(|p| (p.l, p.e) == (l, e))
+    }
+
+    pub(crate) fn swap_room(&self) -> usize {
+        if self.poisoned { 0 } else { self.free.len() }
+    }
+
+    pub(crate) fn is_side_dirty(&self) -> bool {
+        self.side_dirty
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    pub(crate) fn can_release_chunk(&self) -> Result<()> {
+        anyhow::ensure!(self.pending.is_empty(), "replacements in flight");
+        anyhow::ensure!(!self.side_dirty, "unsynchronized side-stream swap work in flight");
+        anyhow::ensure!(!self.poisoned, "expert swapper is poisoned");
+        Ok(())
+    }
+
+    pub(crate) fn begin_swap(
+        &mut self,
+        slots: &mut HashMap<(usize, usize), Slot>,
+        ops: &mut impl SwapOps<E>,
+        inter: usize,
+        dim: usize,
+        victim: (usize, usize),
+        new: (usize, usize),
+        raw: [&[u8]; 3],
+    ) -> std::result::Result<bool, SwapErr> {
+        if self.poisoned {
+            return Err(SwapErr {
+                err: anyhow::anyhow!("expert swapper is poisoned"),
+                side_submitted: false,
+                evicted_victim: None,
+                must_quarantine_source: false,
+                fatal_poison: true,
+            });
+        }
+        let Some(&slot) = slots.get(&victim) else { return Ok(false) };
+        let Some(si) = self.free.pop() else { return Ok(false) };
+        let (stage, stage_cap, ev) = self.stage_meta[si];
+        let after_main = self.after_main;
+        let total_raw = raw[0].len().saturating_add(raw[1].len()).saturating_add(raw[2].len());
+        if total_raw > stage_cap {
+            self.free.push(si);
+            return Err(SwapErr {
+                err: anyhow::anyhow!("begin_swap: expert raw size {total_raw} exceeds staging buffer {stage_cap}"),
+                side_submitted: false,
+                evicted_victim: None,
+                must_quarantine_source: false,
+                fatal_poison: false,
+            });
+        }
+        let (og, ou) = (raw[0].len() as u64, (raw[0].len() + raw[1].len()) as u64);
+        let mut side_submitted = false;
+        let mut evicted_victim: Option<(usize, usize)> = None;
+
+        let fail = |this: &mut Self, ops: &mut dyn FnMut() -> Result<()>, err: anyhow::Error, side_submitted: bool, evicted_victim: Option<(usize, usize)>| -> SwapErr {
+            let is_oom = crate::gpu::no_memory(&err);
+            let mut err = err;
+            let sync_ok = if side_submitted {
+                match ops() {
+                    Ok(()) => {
+                        this.side_dirty = false;
+                        true
+                    }
+                    Err(se) => {
+                        // Side stream did NOT sync: keep `side_dirty = true` and do not release staging slot.
+                        this.side_dirty = true;
+                        err = err.context(format!("cleanup side_sync failed: {se:#}"));
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            if sync_ok && evicted_victim.is_none() {
+                this.free.push(si);
+            }
+            let must_quarantine_source = (side_submitted && !sync_ok) || evicted_victim.is_some();
+            let fatal_poison = !sync_ok || evicted_victim.is_some() || !is_oom;
+            if fatal_poison {
+                this.poisoned = true;
+            }
+            SwapErr {
+                err,
+                side_submitted,
+                evicted_victim,
+                must_quarantine_source,
+                fatal_poison,
+            }
+        };
+
+        // Phase 1 (pre-eviction): record main->side dependency and stage raw weights into the private
+        // staging buffer before invalidating the GPU residency table or removing `victim` from `slots`.
+        if let Err(e) = ops.record(after_main, false) {
+            return Err(fail(self, &mut || ops.side_sync(), e, side_submitted, evicted_victim));
+        }
+        if let Err(e) = ops.wait(after_main, true) {
+            return Err(fail(self, &mut || ops.side_sync(), e, side_submitted, evicted_victim));
+        }
+        if let Err(e) = ops.htod_side(stage, raw[0]) {
+            return Err(fail(self, &mut || ops.side_sync(), e, side_submitted, evicted_victim));
+        }
+        side_submitted = true;
+        self.side_dirty = true;
+        if let Err(e) = ops.htod_side(stage + og, raw[1]) {
+            return Err(fail(self, &mut || ops.side_sync(), e, side_submitted, evicted_victim));
+        }
+        if let Err(e) = ops.htod_side(stage + ou, raw[2]) {
+            return Err(fail(self, &mut || ops.side_sync(), e, side_submitted, evicted_victim));
+        }
+
+        // Phase 2 (eviction + repack): invalidate GPU table entry first; only once queued, remove `victim`
+        // from `slots`. Any error after eviction leaves `evicted_victim = Some(victim)`, `must_quarantine_source = true`,
+        // and `fatal_poison = true`.
+        if let Err(e) = ops.write_entry(victim.0, victim.1, None) {
+            return Err(fail(self, &mut || ops.side_sync(), e, side_submitted, evicted_victim));
+        }
+        slots.remove(&victim);
+        evicted_victim = Some(victim);
+
+        if let Err(e) = ops.repack_side(slot.gu, stage, slot.gate, inter, dim) {
+            return Err(fail(self, &mut || ops.side_sync(), e, side_submitted, evicted_victim));
+        }
+        if let Err(e) = ops.repack_side(slot.gu, stage + og, slot.up, inter, dim) {
+            return Err(fail(self, &mut || ops.side_sync(), e, side_submitted, evicted_victim));
+        }
+        if let Err(e) = ops.repack_side(slot.dn, stage + ou, slot.down, dim, inter) {
+            return Err(fail(self, &mut || ops.side_sync(), e, side_submitted, evicted_victim));
+        }
+        if let Err(e) = ops.record(ev, true) {
+            return Err(fail(self, &mut || ops.side_sync(), e, side_submitted, evicted_victim));
+        }
+        self.pending.push(Pending { l: new.0, e: new.1, slot, stage: si });
+        Ok(true)
+    }
+
+    /// Drop the in-flight replacement for `new`. ALWAYS removes the `Pending` entry before syncing
+    /// so a failed `side_sync()` can NEVER leave a stale entry for a later `commit_ready()` to commit.
+    pub(crate) fn cancel_swap(&mut self, ops: &mut impl SwapOps<E>, new: (usize, usize)) -> Result<bool> {
+        let Some(i) = self.pending.iter().position(|p| (p.l, p.e) == new) else { return Ok(false) };
+        let p = self.pending.swap_remove(i);
+        match ops.side_sync() {
+            Ok(()) => {
+                self.side_dirty = false;
+                self.free.push(p.stage);
+                Ok(true)
+            }
+            Err(e) => {
+                // Side stream did NOT sync: keep `side_dirty = true`, leak `p.stage`, and poison
+                // the swapper so no future swap or commit can proceed.
+                self.side_dirty = true;
+                self.poisoned = true;
+                Err(e.context(format!("cancel_swap({new:?}): side_sync failed after removing pending entry")))
+            }
+        }
+    }
+
+    /// Make finished replacements resident (`all`: synchronize side stream whenever `side_dirty` OR
+    /// `!pending.is_empty()`). Never drops partial commit records when a mid-batch `write_entry` fails.
+    pub(crate) fn commit_ready_detailed(
+        &mut self,
+        slots: &mut HashMap<(usize, usize), Slot>,
+        ops: &mut impl SwapOps<E>,
+        all: bool,
+    ) -> CommitResult {
+        if all && (self.side_dirty || !self.pending.is_empty()) {
+            if let Err(e) = ops.side_sync() {
+                self.poisoned = true;
+                return CommitResult { committed: vec![], err: Some(e) };
+            }
+            self.side_dirty = false;
+        }
+        if self.poisoned {
+            return CommitResult {
+                committed: vec![],
+                err: Some(anyhow::anyhow!("expert swapper is poisoned; refusing to commit replacements")),
+            };
+        }
+        let mut done = vec![];
+        let mut i = 0;
+        while i < self.pending.len() {
+            match ops.done(self.stage_meta[self.pending[i].stage].2) {
+                Ok(true) => done.push(self.pending.swap_remove(i)),
+                Ok(false) => i += 1,
+                Err(e) => {
+                    // Put already-polled `done` items back as pending so nothing is lost.
+                    self.pending.extend(done);
+                    self.poisoned = true;
+                    return CommitResult { committed: vec![], err: Some(e) };
+                }
+            }
+        }
+        let mut out = vec![];
+        let mut done = done.into_iter();
+        while let Some(p) = done.next() {
+            if let Err(e) = ops.write_entry(p.l, p.e, Some(&p.slot)) {
+                self.pending.push(p);
+                self.pending.extend(done);
+                self.poisoned = true;
+                return CommitResult { committed: out, err: Some(e) };
+            }
+            slots.insert((p.l, p.e), p.slot);
+            self.free.push(p.stage);
+            out.push((p.l, p.e));
+        }
+        CommitResult { committed: out, err: None }
+    }
+}
+
 struct Swapper {
-    /// one staging buffer (gate | up | down raw) and one event per in-flight replacement
-    stage: Vec<(Buf, Event)>,
+    /// owns staging device buffers so they outlive `machine`'s raw pointers
+    _stage_bufs: Vec<Buf>,
     /// pinned ring of 32-byte table entries for async writes (at most a few dozen per token; the main stream is
     /// synchronized every token, so a slot is free again long before the ring wraps)
     ring: crate::gpu::HostBuf,
     ring_i: usize,
-    free: Vec<usize>,
-    pending: Vec<Pending>,
-    /// recorded on the main stream before each replacement's copies, which the side stream waits for: a replacement
-    /// can start while the main stream still runs the current token (whose kernels may read the victim's slot)
-    after_main: Event,
+    machine: SwapMachine<Event>,
+}
+
+fn encode_entry(buf_ptr: u64, fast: bool, routed: &mut [RoutedTypes], l: usize, sl: Option<&Slot>) -> [u8; 32] {
+    let mut b = [0u8; 32];
+    match sl {
+        Some(sl) => {
+            routed[l].include(sl.gu, sl.dn);
+            let id = |t: GType| slot_id(t, fast);
+            b[0..8].copy_from_slice(&(sl.gate - buf_ptr).to_le_bytes());
+            b[8..16].copy_from_slice(&(sl.up - buf_ptr).to_le_bytes());
+            b[16..24].copy_from_slice(&(sl.down - buf_ptr).to_le_bytes());
+            b[24..28].copy_from_slice(&id(sl.gu).to_le_bytes());
+            b[28..32].copy_from_slice(&id(sl.dn).to_le_bytes());
+        }
+        None => b[0..8].copy_from_slice(&u64::MAX.to_le_bytes()),
+    }
+    b
+}
+
+struct GpuSwapOps<'a> {
+    g: &'a Gpu,
+    tab_ptr: u64,
+    buf_ptr: u64,
+    n_experts: usize,
+    fast: bool,
+    routed: &'a mut [RoutedTypes],
+    ring: &'a mut crate::gpu::HostBuf,
+    ring_i: &'a mut usize,
+}
+
+impl SwapOps<Event> for GpuSwapOps<'_> {
+    fn record(&mut self, e: Event, side: bool) -> Result<()> {
+        self.g.record(e, side)
+    }
+
+    fn wait(&mut self, e: Event, side: bool) -> Result<()> {
+        self.g.wait(e, side)
+    }
+
+    fn htod_side(&mut self, dst: u64, src: &[u8]) -> Result<()> {
+        self.g.htod_side(dst, src)
+    }
+
+    fn write_entry(&mut self, l: usize, e: usize, sl: Option<&Slot>) -> Result<()> {
+        let b = encode_entry(self.buf_ptr, self.fast, self.routed, l, sl);
+        let dst = self.tab_ptr + ((l * self.n_experts + e) * 32) as u64;
+        let i = *self.ring_i % 1024;
+        *self.ring_i += 1;
+        let r = &mut self.ring.as_mut_slice::<u8>()[i * 32..i * 32 + 32];
+        r.copy_from_slice(&b);
+        self.g.htod(dst, r)
+    }
+
+    fn repack_side(&mut self, ty: GType, src: u64, dst: u64, rows: usize, k: usize) -> Result<()> {
+        repack_on(self.g, true, ty, src, dst, rows, k)
+    }
+
+    fn side_sync(&mut self) -> Result<()> {
+        self.g.side_sync()
+    }
+
+    fn done(&mut self, e: Event) -> Result<bool> {
+        self.g.done(e)
+    }
 }
 
 fn gemv_name(t: GType) -> Result<&'static str> {
@@ -299,6 +668,11 @@ impl GpuExperts {
     /// Upload `which` (layer, expert) pairs into one device buffer on `g`, repacked for the fast kernels unless
     /// DSX_OLD_MOE is set.
     pub fn new(g: &Gpu, m: &Model, which: &[(usize, usize)]) -> Result<GpuExperts> {
+        Self::new_chunked(g, m, which, 0)
+    }
+
+    /// `new` with the store in chunks of `chunk` bytes (0 = one chunk), so whole chunks can be given back while running.
+    pub fn new_chunked(g: &Gpu, m: &Model, which: &[(usize, usize)], chunk: usize) -> Result<GpuExperts> {
         let c = &m.cfg;
         let cfg = ExpCfg { n_layers: c.n_layers, n_experts: c.n_experts, inter: c.inter, dim: c.dim, lim: c.swiglu_limit, rot: c.expert_rot.iter().enumerate().fold(0u64, |m, (l, &r)| m | ((r as u64) << l)) };
         let items: Vec<((usize, usize), RawExpert)> = which
@@ -308,22 +682,43 @@ impl GpuExperts {
                 ((l, e), RawExpert { gate: x.gate.bytes(), up: x.up.bytes(), down: x.down.bytes(), gu: x.gate.ty, dn: x.down.ty })
             })
             .collect();
-        Self::build(g, cfg, &items, std::env::var_os("DSX_OLD_MOE").is_none())
+        Self::build_chunked(g, cfg, &items, std::env::var_os("DSX_OLD_MOE").is_none(), chunk)
     }
 
     /// Upload experts given as raw GGUF bytes; `fast` = repacked for the fast kernels (else raw, for moe_gu / moe_down).
     pub fn build(g: &Gpu, c: ExpCfg, items: &[((usize, usize), RawExpert)], fast: bool) -> Result<GpuExperts> {
+        Self::build_chunked(g, c, items, fast, 0)
+    }
+
+    /// `build` with the store in chunks of `chunk` bytes (0 = one chunk); no expert straddles two chunks.
+    pub fn build_chunked(g: &Gpu, c: ExpCfg, items: &[((usize, usize), RawExpert)], fast: bool, chunk: usize) -> Result<GpuExperts> {
         if fast && (c.dim % 256 != 0 || c.inter % 256 != 0) {
             bail!("fast expert kernels need dim and inter multiples of 256");
         }
         // matrices 256-byte aligned (the fast kernels load 16-byte vectors)
         let al = |n: usize| n.next_multiple_of(256);
-        let total: usize = items.iter().map(|(_, x)| al(x.gate.len()) + al(x.up.len()) + al(x.down.len())).sum();
-        let buf = g.alloc(total.max(1))?;
+        let size = |x: &RawExpert| al(x.gate.len()) + al(x.up.len()) + al(x.down.len());
+        let total: usize = items.iter().map(|(_, x)| size(x)).sum();
+        // chunks are a multiple of 2 MiB (the CUDA allocation granularity on these GPUs; alloc_chunked checks)
+        let chunk = if chunk == 0 { total.max(1).next_multiple_of(2 << 20) } else { chunk.next_multiple_of(2 << 20) };
+        let mut starts = Vec::with_capacity(items.len());
+        let mut end = 0usize;
+        for (_, x) in items {
+            let sz = size(x);
+            anyhow::ensure!(sz <= chunk, "an expert ({sz} bytes) is larger than a store chunk ({chunk})");
+            if end % chunk + sz > chunk {
+                end = end.next_multiple_of(chunk);
+            }
+            starts.push(end);
+            end += sz;
+        }
+        let buf = g.alloc_chunked(end.max(1), chunk)?;
+        anyhow::ensure!(buf.chunk == chunk, "store chunk {} rounded to {} by the allocation granularity", chunk, buf.chunk);
         let stage = if fast { Some(g.alloc(items.iter().map(|(_, x)| x.gate.len().max(x.down.len())).max().unwrap_or(1))?) } else { None };
         let mut slots = HashMap::new();
         let mut off = 0u64;
-        for ((l, e), x) in items {
+        for (((l, e), x), &st) in items.iter().zip(&starts) {
+            off = st as u64;
             let mut put = |b: &[u8], t: GType, rows: usize, k: usize| -> Result<u64> {
                 let p = buf.ptr + off;
                 match &stage {
@@ -372,7 +767,7 @@ impl GpuExperts {
         }
         let tab = g.upload(&tab)?;
         let mut k = HashMap::new();
-        for n in ["gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "gemv_q8_0", "swiglu_s", "add_inplace", "moe_gu", "moe_down", "quant_act", "moe_gu_fast", "moe_down_fast"] {
+        for n in ["gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "gemv_q8_0", "swiglu_s", "add_inplace", "moe_gu", "moe_down", "quant_act", "quant_act_pub", "aux_ingest_plan", "moe_gu_fast", "moe_down_fast", "moe_gu_iq1s_t1", "moe_down_iq1s_t1", "moe_down_iq2xxs_t1"] {
             k.insert(n, g.kernel(n)?);
         }
         let mut t16 = vec![None; c.n_layers];
@@ -392,7 +787,7 @@ impl GpuExperts {
         };
         let (cgu, cd) = if split == T16Split::Auto { (T16_SGU_MAX, T16_SD_MAX) } else { (sgu, sd) };
         let t16b = if t16.iter().any(|v| v.is_some()) {
-            for n in ["t16d_prep", "t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5", "t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5", "t16d_post_gu", "t16d_post_down"] {
+            for n in ["t16d_prep", "t16d_chat_3", "t16d_chat_4", "t16d_chat_5", "t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5", "t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5", "t16d_post_gu", "t16d_post_down"] {
                 k.insert(n, g.kernel(n)?);
             }
             let (p, d, i) = (MAXT * MAXK, c.dim, c.inter);
@@ -418,10 +813,12 @@ impl GpuExperts {
         let f = |n: usize| g.alloc_zeroed(n * 4);
         let fast = if fast {
             let (nx, nh) = (MAXT * c.dim, MAXT * MAXK * c.inter);
+            let aux_pkt_bytes = crate::handoff::AuxPktLayout::new(c.dim).total_bytes;
             Some(Fast {
                 xq: g.alloc_zeroed(nx)?,
                 xd: f(nx / 256)?,
                 xs: g.alloc_zeroed(nx / 64 * 2)?,
+                aux_in: g.alloc_zeroed(aux_pkt_bytes)?,
                 h: f(nh)?,
                 hq: g.alloc_zeroed(nh)?,
                 hd: f(nh / 256)?,
@@ -434,7 +831,13 @@ impl GpuExperts {
             None
         };
         let smem = slots.values().flat_map(|s| [tile_smem(s.gu), tile_smem(s.dn)]).max().unwrap_or(0);
+        let mut routed = vec![RoutedTypes::default(); c.n_layers];
+        for (&(l, _), sl) in &slots {
+            routed[l].include(sl.gu, sl.dn);
+        }
         let mut s = GpuExperts {
+            routed,
+            dp4a: !std::env::var("DSX_MOE_DP4A").is_ok_and(|v| v == "0"),
             buf,
             tab,
             sel: g.alloc_zeroed(4 * MAXT * MAXK)?,
@@ -504,7 +907,7 @@ impl GpuExperts {
             .collect();
         g.htod_sync(self.x.ptr, &x)?;
         let b = self.t16b.as_ref().unwrap().ptrs();
-        let run = |sp: (usize, usize)| self.run_t16_on(g, l, self.sel.ptr, self.wts.ptr, k, 1, self.x.ptr, self.out.ptr, kg, kd, &b, sp);
+        let run = |sp: (usize, usize)| self.run_t16_on(g, l, self.sel.ptr, self.wts.ptr, k, 1, self.x.ptr, self.out.ptr, kg, kd, &b, sp, false);
         let t0 = std::time::Instant::now();
         while t0.elapsed().as_millis() < 300 {
             for _ in 0..20 {
@@ -512,15 +915,15 @@ impl GpuExperts {
             }
             g.sync()?;
         }
-        let (e0, e1) = (g.timed_event()?, g.timed_event()?);
+        let (e0, e1) = (g.owned_timed_event()?, g.owned_timed_event()?);
         let time = |sp: (usize, usize)| -> Result<f32> {
-            g.record(e0, false)?;
+            g.record(e0.raw(), false)?;
             for _ in 0..40 {
                 run(sp)?;
             }
-            g.record(e1, false)?;
-            g.event_sync(e1)?;
-            Ok(g.elapsed_ms(e0, e1)? / 40.0)
+            g.record(e1.raw(), false)?;
+            g.event_sync(e1.raw())?;
+            Ok(g.elapsed_ms(e0.raw(), e1.raw())? / 40.0)
         };
         let best = |cands: Vec<(usize, usize)>| -> Result<Vec<((usize, usize), f32)>> {
             let mut c: Vec<((usize, usize), f32)> = cands.into_iter().map(clamp).map(|p| (p, f32::INFINITY)).collect();
@@ -548,13 +951,32 @@ impl GpuExperts {
         Ok(())
     }
 
+    /// T16 decode k-splits (gate/up, down) as resolved for this store (DSX_T16_SPLIT, default or timed)
+    pub fn t16_split(&self) -> (usize, usize) {
+        self.t16_split
+    }
+
     /// Allow up to `n` in-flight replacements (fast layout only), each staging at most `max_raw` bytes.
     pub fn enable_swaps(&mut self, g: &Gpu, n: usize, max_raw: usize) -> Result<()> {
         if self.fast.is_none() || n == 0 {
             return Ok(());
         }
-        let stage = (0..n).map(|_| Ok((g.alloc(max_raw)?, g.event()?))).collect::<Result<Vec<_>>>()?;
-        self.swap = Some(Swapper { stage, ring: crate::gpu::HostBuf::new(32 * 1024)?, ring_i: 0, free: (0..n).rev().collect(), pending: vec![], after_main: g.event()? });
+        let _l = crate::memledger::label("expert swap staging buffers");
+        let mut stage_bufs = Vec::with_capacity(n);
+        let mut stage_meta = Vec::with_capacity(n);
+        for _ in 0..n {
+            let b = g.alloc(max_raw)?;
+            let ev = g.event()?;
+            stage_meta.push((b.ptr, b.bytes, ev));
+            stage_bufs.push(b);
+        }
+        let after_main = g.event()?;
+        self.swap = Some(Swapper {
+            _stage_bufs: stage_bufs,
+            ring: crate::gpu::HostBuf::new(32 * 1024)?,
+            ring_i: 0,
+            machine: SwapMachine::new(stage_meta, after_main),
+        });
         Ok(())
     }
 
@@ -569,29 +991,22 @@ impl GpuExperts {
 
     /// replacements started and not committed yet
     pub fn pending(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.swap.iter().flat_map(|s| s.pending.iter().map(|p| (p.l, p.e)))
+        self.swap.iter().flat_map(|s| s.machine.pending())
     }
 
     /// free staging buffers (how many replacements can start now)
     pub fn swap_room(&self) -> usize {
-        self.swap.as_ref().map_or(0, |s| s.free.len())
+        self.swap.as_ref().map_or(0, |s| s.machine.swap_room())
+    }
+
+    /// True if side-stream work was submitted without a subsequent verified `side_sync()`.
+    pub fn is_side_dirty(&self) -> bool {
+        self.swap.as_ref().is_some_and(|s| s.machine.is_side_dirty())
     }
 
     /// ExpSlot entry of `sl` (None = not resident) written to the device table, ordered on the main stream
     fn write_entry(&mut self, g: &Gpu, l: usize, e: usize, sl: Option<&Slot>) -> Result<()> {
-        let mut b = [0u8; 32];
-        match sl {
-            Some(sl) => {
-                let fast = self.fast.is_some();
-                let id = |t: GType| slot_id(t, fast);
-                b[0..8].copy_from_slice(&(sl.gate - self.buf.ptr).to_le_bytes());
-                b[8..16].copy_from_slice(&(sl.up - self.buf.ptr).to_le_bytes());
-                b[16..24].copy_from_slice(&(sl.down - self.buf.ptr).to_le_bytes());
-                b[24..28].copy_from_slice(&id(sl.gu).to_le_bytes());
-                b[28..32].copy_from_slice(&id(sl.dn).to_le_bytes());
-            }
-            None => b[0..8].copy_from_slice(&u64::MAX.to_le_bytes()),
-        }
+        let b = encode_entry(self.buf.ptr, self.fast.is_some(), &mut self.routed, l, sl);
         let dst = self.tab.ptr + ((l * self.n_experts + e) * 32) as u64;
         match self.swap.as_mut() {
             Some(sw) => {
@@ -608,69 +1023,75 @@ impl GpuExperts {
     /// Drop `victim` and start loading `new` (raw GGUF matrices `raw`, same types as the victim) into its slot; `new` is
     /// resident after commit_ready. May run while the main stream still has the current token queued: the table write
     /// follows that work on the main stream, and the copies into the slot wait for it on the side stream.
-    pub fn begin_swap(&mut self, g: &Gpu, victim: (usize, usize), new: (usize, usize), raw: [&[u8]; 3]) -> Result<bool> {
-        let (Some(sw), Some(vs)) = (self.swap.as_mut(), self.slots.get(&victim)) else { return Ok(false) };
-        let Some(si) = sw.free.pop() else { return Ok(false) };
-        let (stage, ev, after_main) = (sw.stage[si].0.ptr, sw.stage[si].1, sw.after_main);
-        let (gu, dn, inter, dim) = (vs.gu, vs.dn, self.inter, self.dim);
-        let slot = Slot { gate: vs.gate, up: vs.up, down: vs.down, gu, dn };
-        let _ = sw;
-        self.slots.remove(&victim);
-        self.write_entry(g, victim.0, victim.1, None)?;
-        let (og, ou) = (raw[0].len() as u64, (raw[0].len() + raw[1].len()) as u64);
-        g.record(after_main, false)?;
-        g.wait(after_main, true)?;
-        g.htod_side(stage, raw[0])?;
-        g.htod_side(stage + og, raw[1])?;
-        g.htod_side(stage + ou, raw[2])?;
-        repack_on(g, true, gu, stage, slot.gate, inter, dim)?;
-        repack_on(g, true, gu, stage + og, slot.up, inter, dim)?;
-        repack_on(g, true, dn, stage + ou, slot.down, dim, inter)?;
-        g.record(ev, true)?;
-        self.swap.as_mut().unwrap().pending.push(Pending { l: new.0, e: new.1, slot, stage: si });
-        Ok(true)
+    ///
+    /// Failure safety (B5 / B5-R1 / B4/B5-R2): all staging validation, side-stream H2D copies into the private staging
+    /// buffer, and `after_main` event synchronization run *before* invalidating the GPU table entry or removing `victim`
+    /// from `self.slots`. Any error after side-stream DMA submission attempts `g.side_sync()` before returning; if sync
+    /// fails or eviction already occurred, `SwapErr` reports `must_quarantine_source = true` and `fatal_poison = true`.
+    pub fn begin_swap(&mut self, g: &Gpu, victim: (usize, usize), new: (usize, usize), raw: [&[u8]; 3]) -> std::result::Result<bool, SwapErr> {
+        let Some(sw) = self.swap.as_mut() else { return Ok(false) };
+        let mut ops = GpuSwapOps {
+            g,
+            tab_ptr: self.tab.ptr,
+            buf_ptr: self.buf.ptr,
+            n_experts: self.n_experts,
+            fast: self.fast.is_some(),
+            routed: &mut self.routed,
+            ring: &mut sw.ring,
+            ring_i: &mut sw.ring_i,
+        };
+        sw.machine.begin_swap(&mut self.slots, &mut ops, self.inter, self.dim, victim, new, raw)
     }
 
-    /// Drop the in-flight replacement that brings `new` in (an exchange whose other half failed): it waits for the copy,
-    /// leaves `new` out of the table and frees the stage. The victim's slot was overwritten and stays unused until the
-    /// next start. False when no replacement for `new` is in flight.
+    /// Drop the in-flight replacement that brings `new` in (an exchange whose other half failed): always removes `new`
+    /// from `pending` before syncing the side stream so a sync failure can never leave a stale pending entry that a
+    /// subsequent `commit_ready()` could commit. False when no replacement for `new` is in flight.
     pub fn cancel_swap(&mut self, g: &Gpu, new: (usize, usize)) -> Result<bool> {
         let Some(sw) = self.swap.as_mut() else { return Ok(false) };
-        let Some(i) = sw.pending.iter().position(|p| (p.l, p.e) == new) else { return Ok(false) };
-        g.side_sync()?;
-        let p = sw.pending.swap_remove(i);
-        sw.free.push(p.stage);
-        Ok(true)
+        let mut ops = GpuSwapOps {
+            g,
+            tab_ptr: self.tab.ptr,
+            buf_ptr: self.buf.ptr,
+            n_experts: self.n_experts,
+            fast: self.fast.is_some(),
+            routed: &mut self.routed,
+            ring: &mut sw.ring,
+            ring_i: &mut sw.ring_i,
+        };
+        sw.machine.cancel_swap(&mut ops, new)
     }
 
     /// whether a replacement bringing (l, e) in is in flight
     pub fn is_pending(&self, l: usize, e: usize) -> bool {
-        self.swap.as_ref().is_some_and(|sw| sw.pending.iter().any(|p| (p.l, p.e) == (l, e)))
+        self.swap.as_ref().is_some_and(|sw| sw.machine.is_pending(l, e))
+    }
+
+    /// Make finished replacements resident (`all`: wait for every one and any unsynchronized `side_dirty` work).
+    /// Returns both committed experts and any error so partial commits are booked and errors are never swallowed.
+    pub fn commit_ready_detailed(&mut self, g: &Gpu, all: bool) -> CommitResult {
+        let Some(sw) = self.swap.as_mut() else {
+            return CommitResult { committed: vec![], err: None };
+        };
+        let mut ops = GpuSwapOps {
+            g,
+            tab_ptr: self.tab.ptr,
+            buf_ptr: self.buf.ptr,
+            n_experts: self.n_experts,
+            fast: self.fast.is_some(),
+            routed: &mut self.routed,
+            ring: &mut sw.ring,
+            ring_i: &mut sw.ring_i,
+        };
+        sw.machine.commit_ready_detailed(&mut self.slots, &mut ops, all)
     }
 
     /// Make finished replacements resident (`all`: wait for every one). Returns the experts committed.
     pub fn commit_ready(&mut self, g: &Gpu, all: bool) -> Result<Vec<(usize, usize)>> {
-        let Some(sw) = self.swap.as_mut() else { return Ok(vec![]) };
-        if all && !sw.pending.is_empty() {
-            g.side_sync()?;
+        let r = self.commit_ready_detailed(g, all);
+        match r.err {
+            None => Ok(r.committed),
+            Some(e) => Err(e),
         }
-        let mut done = vec![];
-        let mut i = 0;
-        while i < sw.pending.len() {
-            if g.done(sw.stage[sw.pending[i].stage].1)? {
-                done.push(sw.pending.swap_remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        let mut out = vec![];
-        for p in done {
-            self.write_entry(g, p.l, p.e, Some(&p.slot))?;
-            self.slots.insert((p.l, p.e), p.slot);
-            self.swap.as_mut().unwrap().free.push(p.stage);
-            out.push((p.l, p.e));
-        }
-        Ok(out)
     }
 
     /// device pointers (gate, up, down) of a resident expert and the type ids of gate/up and down as dequant_f16
@@ -682,6 +1103,101 @@ impl GpuExperts {
 
     pub fn has(&self, l: usize, e: usize) -> bool {
         self.slots.contains_key(&(l, e))
+    }
+
+    /// The store chunk an expert's slot lies in.
+    fn chunk_of(&self, sl: &Slot) -> usize {
+        ((sl.gate - self.buf.ptr) as usize) / self.buf.chunk
+    }
+
+    /// Store chunks: (chunk bytes, total chunks, chunks backed by memory now).
+    pub fn chunk_info(&self) -> (usize, usize, usize) {
+        (self.buf.chunk, self.buf.chunks(), self.buf.mapped())
+    }
+
+    /// Residents of each backed chunk: (chunk, its experts).
+    pub fn chunk_residents(&self) -> Vec<(usize, Vec<(usize, usize)>)> {
+        let mut v: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = (0..self.buf.chunks()).filter(|&i| self.buf.is_mapped(i)).map(|i| (i, vec![])).collect();
+        for (k, sl) in &self.slots {
+            if let Some(list) = v.get_mut(&self.chunk_of(sl)) {
+                list.push(*k);
+            }
+        }
+        v.into_iter().collect()
+    }
+
+    /// Give chunk `i`'s memory back: its experts stop being resident (table entries ~0) and the chunk is unmapped.
+    /// Between tokens only, with no replacement in flight (`commit_ready(.., true)` first). Returns the experts that
+    /// left, for the caller to hand to the CPU side (`on_cpu`).
+    pub fn release_chunk(&mut self, g: &Gpu, i: usize) -> Result<Vec<(usize, usize)>> {
+        anyhow::ensure!(self.buf.is_mapped(i), "store chunk {i} is not backed");
+        if let Some(s) = self.swap.as_ref() {
+            s.machine.can_release_chunk()?;
+        }
+        let gone: Vec<(usize, usize)> = self.slots.iter().filter(|(_, sl)| self.chunk_of(sl) == i).map(|(k, _)| *k).collect();
+        for &(l, e) in &gone {
+            // the GPU's table first: after an error here an expert is resident in both books or in neither
+            self.write_entry(g, l, e, None)?;
+            self.slots.remove(&(l, e));
+        }
+        g.sync()?;
+        self.buf.unmap(i)?;
+        Ok(gone)
+    }
+
+    /// Back chunk `i` with memory again and load `items` (raw GGUF matrices) into it, as many as fit, in order. Between
+    /// tokens only. Returns the experts that became resident, for the caller to take off the CPU side.
+    pub fn fill_chunk(&mut self, g: &Gpu, i: usize, items: &[((usize, usize), RawExpert)]) -> Result<Vec<(usize, usize)>> {
+        let al = |n: usize| n.next_multiple_of(256);
+        let (base, end) = (i * self.buf.chunk, (i + 1) * self.buf.chunk);
+        let fast = self.fast.is_some();
+        // before the chunk is mapped: failing afterwards would leave a backed chunk without experts
+        let stage = if fast { Some(g.alloc(items.iter().map(|(_, x)| x.gate.len().max(x.down.len())).max().unwrap_or(1))?) } else { None };
+        self.buf.map(i)?;
+        let (inter, dim) = (self.inter, self.dim);
+        let mut off = base;
+        let mut placed = vec![];
+        for ((l, e), x) in items {
+            if self.slots.contains_key(&(*l, *e)) {
+                continue;
+            }
+            // the same per-layer kind of expert as the store holds (T16 K, or no T16)
+            let t16 = match (crate::t16::k2(x.gu), crate::t16::k2(x.dn)) {
+                (Some(a), Some(b)) => Some((a, b)),
+                _ => None,
+            };
+            if self.t16.get(*l).copied().flatten() != t16 {
+                continue;
+            }
+            // the fast kernels' shared memory was sized at build for the types then resident (review D3)
+            if fast && tile_smem(x.gu).max(tile_smem(x.dn)) > self.smem {
+                continue;
+            }
+            let sz = al(x.gate.len()) + al(x.up.len()) + al(x.down.len());
+            if off + sz > end {
+                break;
+            }
+            let mut put = |b: &[u8], t: GType, rows: usize, k: usize| -> Result<u64> {
+                let p = self.buf.ptr + off as u64;
+                match &stage {
+                    Some(st) => {
+                        g.htod_sync(st.ptr, b)?;
+                        repack(g, t, st.ptr, p, rows, k)?;
+                    }
+                    None => g.htod_sync(p, b)?,
+                }
+                off += al(b.len());
+                Ok(p)
+            };
+            let (gp, up, dp) = (put(x.gate, x.gu, inter, dim)?, put(x.up, x.gu, inter, dim)?, put(x.down, x.dn, dim, inter)?);
+            let sl = Slot { gate: gp, up, down: dp, gu: x.gu, dn: x.dn };
+            self.write_entry(g, *l, *e, Some(&sl))?;
+            self.slots.insert((*l, *e), sl);
+            placed.push((*l, *e));
+        }
+        g.sync()?;
+        drop(stage);
+        Ok(placed)
     }
 
     /// true when the weights are in the fast-kernel layout
@@ -752,6 +1268,35 @@ impl GpuExperts {
         )
     }
 
+    /// Override DSX_MOE_DP4A for A/B measurements on the same weights.
+    pub fn set_moe_dp4a(&mut self, enabled: bool) {
+        self.dp4a = enabled;
+    }
+
+    /// True when layer `l` on `T = 1` runs the dp4a `moe_gu_iq1s_t1` path (consuming unpermuted `xq` + per-32 `xs`).
+    pub fn uses_gu_iq1_t1(&self, l: usize) -> bool {
+        self.fast.is_some() && self.t16[l].is_none() && self.dp4a && KS == 2 && self.routed[l].gu_iq1
+    }
+
+    /// True when this store on `T = 1` can publish the dp4a `aux_pkt` (`quant_act_pub`) for aux GPUs in layer `l`.
+    /// Covers layers where main GPU itself uses `moe_gu_iq1s_t1` or has no resident experts (`!seen`, so `plan[0] == 0`).
+    pub fn can_emit_aux_pkt_t1(&self, l: usize) -> bool {
+        self.fast.is_some()
+            && self.t16[l].is_none()
+            && self.dp4a
+            && KS == 2
+            && (self.routed[l].gu_iq1 || !self.routed[l].seen)
+    }
+
+    /// True when layer `l` on `T = 1` runs `moe_down_iq1s_t1` or `moe_down_iq2xxs_t1` (coalesced `float4` writeback).
+    pub fn uses_down_dp4a_t1(&self, l: usize) -> bool {
+        self.fast.is_some()
+            && self.t16[l].is_none()
+            && self.dp4a
+            && KS == 2
+            && (self.routed[l].down_iq1 || self.routed[l].down_iq2)
+    }
+
     /// Enqueue T tokens' resident picks of layer `l` on the repacked store: sel/wts [T][K] and x [T][dim] device
     /// pointers, out [T][dim] = per token the weighted sum of its resident picks (0 if none). An expert picked by
     /// several tokens is read once. Four launches: quantize x (+ plan), gate/up, quantize h, down.
@@ -764,30 +1309,239 @@ impl GpuExperts {
         if let Some((kg, kd)) = self.t16[l] {
             return self.run_t16(g, l, sel, wts, k, t, x, out, kg, kd);
         }
-        let (dim, inter) = (self.dim, self.inter);
+        let dim = self.dim;
         let (tab, e) = (Arg::P(self.tab.ptr), Arg::I(self.n_experts as i32));
         let rot = ((self.rot >> l) & 1) as i32;
+        // KS=2 is the reduction order implemented by routed_row.
+        let r = if t == 1 && self.dp4a && KS == 2 { self.routed[l] } else { RoutedTypes::default() };
+        // quant_act bit 1 skips the mma byte permutation for dp4a.
         g.launch(
             self.k["quant_act"],
             ((dim / 256) as u32, t as u32, 1),
             256,
             0,
-            &[Arg::P(x), Arg::I(dim as i32), Arg::P(f.xq.ptr), Arg::P(f.xd.ptr), Arg::P(f.xs.ptr), Arg::P(sel), tab, Arg::I(l as i32), e, Arg::I(k as i32), Arg::I(t as i32), Arg::P(f.plan.ptr), Arg::I(rot)],
+            &[Arg::P(x), Arg::I(dim as i32), Arg::P(f.xq.ptr), Arg::P(f.xd.ptr), Arg::P(f.xs.ptr), Arg::P(sel), tab, Arg::I(l as i32), e, Arg::I(k as i32), Arg::I(t as i32), Arg::P(f.plan.ptr), Arg::I(rot | ((r.gu_iq1 as i32) << 1))],
         )?;
+        self.run_after_quant_x(g, f, l, wts, k, t, f.xq.ptr, f.xd.ptr, f.xs.ptr, out, rot, r)
+    }
+
+    /// Match run_device_fast's quant_act layout. Raw and T16 kernels need x itself.
+    pub(crate) fn peer_mode(&self, l: usize, t: usize) -> Option<i32> {
+        (self.fast.is_some() && self.t16[l].is_none()).then(|| {
+            ((self.rot >> l) & 1) as i32 | (((t == 1 && self.uses_gu_iq1_t1(l)) as i32) << 1)
+        })
+    }
+
+    pub(crate) fn peer_plan(&self, g: &Gpu, kernel: Kernel, l: usize, k: usize, t: usize) -> Result<()> {
+        if self.peer_mode(l, t).is_none() {
+            return Ok(());
+        }
+        let f = self.fast.as_ref().unwrap();
+        g.launch(kernel, (1, 1, 1), 128, 0, &[Arg::P(self.sel.ptr), Arg::P(self.tab.ptr),
+            Arg::I(l as i32), Arg::I(self.n_experts as i32), Arg::I(k as i32), Arg::I(t as i32), Arg::P(f.plan.ptr)])
+    }
+
+    pub(crate) fn run_peer(&self, g: &Gpu, l: usize, k: usize, t: usize, base: u64) -> Result<()> {
+        let mode = self.peer_mode(l, t);
+        let p = crate::gpumodel::nvlink::Packet::new(self.dim, k, t, mode.is_none())?;
+        let (wts, x) = (base + p.wts as u64, base + p.xq as u64);
+        if let Some(rot) = mode {
+            let r = if t == 1 && self.dp4a && KS == 2 { self.routed[l] } else { RoutedTypes::default() };
+            self.run_after_quant_x(g, self.fast.as_ref().unwrap(), l, wts, k, t, x,
+                base + p.xd as u64, base + p.xs as u64, self.out.ptr, rot & 1, r)
+        } else if t == 1 {
+            self.run_device(g, l, self.sel.ptr, wts, k, x, self.out.ptr)
+        } else {
+            self.run_device_fast(g, l, self.sel.ptr, wts, k, t, x, self.out.ptr)
+        }
+    }
+
+    /// Main-GPU `T = 1` fast path (`DSX_AUX_FAST=1`): runs `quant_act_pub` (writing local VRAM and packed `aux_pkt`
+    /// in `Xch`), raises `aux_route_flag = seq` immediately so aux GPUs run in parallel with main GPU's experts, then
+    /// finishes gate/up, `quant_act(h)`, and down identically to `run_device_fast`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_device_pub_aux(
+        &self,
+        g: &Gpu,
+        l: usize,
+        sel: u64,
+        wts: u64,
+        k: usize,
+        x: u64,
+        out: u64,
+        aux_pkt_dev: u64,
+        aux_route_flag: u64,
+        seq: u32,
+    ) -> Result<()> {
+        let Some(f) = self.fast.as_ref() else { bail!("expert store is not repacked (DSX_OLD_MOE)") };
+        if k == 0 || k > MAXK {
+            bail!("run_device_pub_aux: K = {k} (max {MAXK})");
+        }
+        anyhow::ensure!(self.can_emit_aux_pkt_t1(l), "run_device_pub_aux: layer {l} cannot emit dp4a aux_pkt");
+        let dim = self.dim;
+        let lay = crate::handoff::AuxPktLayout::new(dim);
+        let (tab, e) = (Arg::P(self.tab.ptr), Arg::I(self.n_experts as i32));
+        let rot = ((self.rot >> l) & 1) as i32;
+        let r = self.routed[l];
         g.launch(
-            self.k["moe_gu_fast"],
-            ((inter as u32).div_ceil(16 * ROWT), (t * k) as u32, 1),
-            32 * KS,
-            self.smem,
-            &[tab, Arg::I(l as i32), e, Arg::P(f.plan.ptr), Arg::P(wts), Arg::I(k as i32), Arg::P(self.buf.ptr), Arg::P(f.xq.ptr), Arg::P(f.xd.ptr), Arg::P(f.xs.ptr), Arg::P(f.h.ptr), Arg::I(inter as i32), Arg::I(dim as i32), Arg::F(self.lim)],
+            self.k["quant_act_pub"],
+            ((dim / 256) as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(x),
+                Arg::I(dim as i32),
+                Arg::P(f.xq.ptr),
+                Arg::P(f.xd.ptr),
+                Arg::P(f.xs.ptr),
+                Arg::P(sel),
+                Arg::P(wts),
+                tab,
+                Arg::I(l as i32),
+                e,
+                Arg::I(k as i32),
+                Arg::P(f.plan.ptr),
+                Arg::I(rot),
+                Arg::P(aux_pkt_dev),
+                Arg::I(lay.xd_off as i32),
+                Arg::I(lay.xs_off as i32),
+            ],
+        )?;
+        g.write_value(aux_route_flag, seq)?;
+        self.run_after_quant_x(g, f, l, wts, k, 1, f.xq.ptr, f.xd.ptr, f.xs.ptr, out, rot, r)
+    }
+
+    /// Aux-GPU `T = 1` Option 2 ingest: zero-copy coalesced `ld.global.cv.v4.u32` copy of packed `aux_pkt` from mapped
+    /// pinned `Xch` into `f.aux_in` (hot in L2) + resident expert `plan` build in one 256-thread launch.
+    pub fn ingest_aux_pkt_zerocopy_t1(&self, g: &Gpu, l: usize, aux_pkt_dev: u64, k: usize) -> Result<()> {
+        let Some(f) = self.fast.as_ref() else { bail!("expert store is not repacked (DSX_OLD_MOE)") };
+        if k == 0 || k > MAXK {
+            bail!("ingest_aux_pkt_zerocopy_t1: K = {k} (max {MAXK})");
+        }
+        let lay = crate::handoff::AuxPktLayout::new(self.dim);
+        let n_vec4 = (lay.total_bytes / 16) as i32;
+        g.launch(
+            self.k["aux_ingest_plan"],
+            (1, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(aux_pkt_dev),
+                Arg::P(f.aux_in.ptr),
+                Arg::I(n_vec4),
+                Arg::P(self.tab.ptr),
+                Arg::I(l as i32),
+                Arg::I(self.n_experts as i32),
+                Arg::I(k as i32),
+                Arg::P(f.plan.ptr),
+            ],
+        )
+    }
+
+    /// Aux-GPU `T = 1` Option 1 ingest: single 5.5 KB `cuMemcpyHtoDAsync` into `f.aux_in` + plan-only `aux_ingest_plan`.
+    pub fn ingest_aux_pkt_htod_t1(&self, g: &Gpu, l: usize, aux_pkt_host: &[u8], k: usize) -> Result<()> {
+        let Some(f) = self.fast.as_ref() else { bail!("expert store is not repacked (DSX_OLD_MOE)") };
+        if k == 0 || k > MAXK {
+            bail!("ingest_aux_pkt_htod_t1: K = {k} (max {MAXK})");
+        }
+        g.htod(f.aux_in.ptr, aux_pkt_host)?;
+        g.launch(
+            self.k["aux_ingest_plan"],
+            (1, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(f.aux_in.ptr),
+                Arg::P(f.aux_in.ptr),
+                Arg::I(0),
+                Arg::P(self.tab.ptr),
+                Arg::I(l as i32),
+                Arg::I(self.n_experts as i32),
+                Arg::I(k as i32),
+                Arg::P(f.plan.ptr),
+            ],
+        )
+    }
+
+    /// Aux-GPU `T = 1` expert execution directly from `f.aux_in` (after `ingest_aux_pkt_*_t1`): skips `quant_act(x)`
+    /// completely and runs `moe_gu_iq1s_t1`, `quant_act(h)`, and `moe_down_*_t1` into `out` (VRAM or mapped `Xch.y_aux`).
+    pub fn run_device_from_aux_pkt_t1(&self, g: &Gpu, l: usize, k: usize, out: u64) -> Result<()> {
+        let Some(f) = self.fast.as_ref() else { bail!("expert store is not repacked (DSX_OLD_MOE)") };
+        anyhow::ensure!(self.uses_gu_iq1_t1(l), "run_device_from_aux_pkt_t1: layer {l} does not use dp4a gu_iq1");
+        let lay = crate::handoff::AuxPktLayout::new(self.dim);
+        let rot = ((self.rot >> l) & 1) as i32;
+        let r = self.routed[l];
+        self.run_after_quant_x(
+            g,
+            f,
+            l,
+            f.aux_in.ptr + lay.wts_off as u64,
+            k,
+            1,
+            f.aux_in.ptr + lay.xq_off as u64,
+            f.aux_in.ptr + lay.xd_off as u64,
+            f.aux_in.ptr + lay.xs_off as u64,
+            out,
+            rot,
+            r,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_after_quant_x(
+        &self,
+        g: &Gpu,
+        f: &Fast,
+        l: usize,
+        wts: u64,
+        k: usize,
+        t: usize,
+        xq: u64,
+        xd: u64,
+        xs: u64,
+        out: u64,
+        rot: i32,
+        r: RoutedTypes,
+    ) -> Result<()> {
+        let (dim, inter) = (self.dim, self.inter);
+        let (tab, e) = (Arg::P(self.tab.ptr), Arg::I(self.n_experts as i32));
+        let down = r.down_iq1 || r.down_iq2;
+        g.launch(
+            self.k[if r.gu_iq1 { "moe_gu_iq1s_t1" } else { "moe_gu_fast" }],
+            (
+                (inter as u32).div_ceil(if r.gu_iq1 { 16 } else { 16 * ROWT }),
+                if r.gu_iq1 { (t * k).min(2) as u32 } else { (t * k) as u32 },
+                1,
+            ),
+            if r.gu_iq1 { 256 } else { 32 * KS },
+            if r.gu_iq1 { 0 } else { self.smem },
+            &[tab, Arg::I(l as i32), e, Arg::P(f.plan.ptr), Arg::P(wts), Arg::I(k as i32), Arg::P(self.buf.ptr), Arg::P(xq), Arg::P(xd), Arg::P(xs), Arg::P(f.h.ptr), Arg::I(inter as i32), Arg::I(dim as i32), Arg::F(self.lim)],
         )?;
         g.launch(
             self.k["quant_act"],
             ((inter / 256) as u32, (t * k) as u32, 1),
             256,
             0,
-            &[Arg::P(f.h.ptr), Arg::I(inter as i32), Arg::P(f.hq.ptr), Arg::P(f.hd.ptr), Arg::P(f.hs.ptr), Arg::P(0), tab, Arg::I(0), e, Arg::I(0), Arg::I(0), Arg::P(0), Arg::I(rot)],
+            &[Arg::P(f.h.ptr), Arg::I(inter as i32), Arg::P(f.hq.ptr), Arg::P(f.hd.ptr), Arg::P(f.hs.ptr), Arg::P(0), tab, Arg::I(0), e, Arg::I(0), Arg::I(0), Arg::P(if t == 1 { f.plan.ptr } else { 0 }), Arg::I(rot | ((down as i32) << 1))],
         )?;
+        if down {
+            if r.down_iq2 {
+                return g.launch(
+                    self.k["moe_down_iq2xxs_t1"],
+                    ((dim as u32).div_ceil(32), 1, 1),
+                    256,
+                    0,
+                    &[tab, Arg::I(l as i32), e, Arg::P(f.plan.ptr), Arg::P(self.buf.ptr), Arg::P(f.hq.ptr), Arg::P(f.hd.ptr), Arg::P(out), Arg::I(inter as i32), Arg::I(dim as i32)],
+                );
+            }
+            return g.launch(
+                self.k["moe_down_iq1s_t1"],
+                ((dim as u32).div_ceil(32), 1, 1),
+                256,
+                0,
+                &[tab, Arg::I(l as i32), e, Arg::P(f.plan.ptr), Arg::P(self.buf.ptr), Arg::P(f.hq.ptr), Arg::P(f.hd.ptr), Arg::P(f.hs.ptr), Arg::P(out), Arg::I(inter as i32), Arg::I(dim as i32)],
+            );
+        }
         g.launch(
             self.k["moe_down_fast"],
             ((dim as u32).div_ceil(16 * ROWT), (t * k) as u32, 1),
@@ -804,7 +1558,8 @@ impl GpuExperts {
     #[allow(clippy::too_many_arguments)]
     fn run_t16(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64, kg: usize, kd: usize) -> Result<()> {
         let b = self.t16b.as_ref().unwrap().ptrs();
-        self.run_t16_on(g, l, sel, wts, k, t, x, out, kg, kd, &b, self.t16_split)
+        let chat = (2..=4).contains(&t) && t * k <= 32 && std::env::var("DSX_BATCH_DECODE").is_ok_and(|v| v == "1");
+        self.run_t16_on(g, l, sel, wts, k, t, x, out, kg, kd, &b, self.t16_split, chat)
     }
 
     /// whether layer `l`'s experts here are T16 (run_t16_ext applies)
@@ -819,11 +1574,11 @@ impl GpuExperts {
     pub fn run_t16_ext(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64, scratch: u64) -> Result<()> {
         let Some((kg, kd)) = self.t16[l] else { bail!("run_t16_ext: layer {l} is not T16") };
         let b = T16Ptrs::carve(scratch, t * k, self.dim, self.inter);
-        self.run_t16_on(g, l, sel, wts, k, t, x, out, kg, kd, &b, (T16_SGU, T16_SD))
+        self.run_t16_on(g, l, sel, wts, k, t, x, out, kg, kd, &b, (T16_SGU, T16_SD), false)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_t16_on(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64, kg: usize, kd: usize, b: &T16Ptrs, (sgu, sd): (usize, usize)) -> Result<()> {
+    fn run_t16_on(&self, g: &Gpu, l: usize, sel: u64, wts: u64, k: usize, t: usize, x: u64, out: u64, kg: usize, kd: usize, b: &T16Ptrs, (sgu, sd): (usize, usize), chat: bool) -> Result<()> {
         let (dim, inter, picks) = (self.dim, self.inter, t * k);
         let (tab, base, e) = (Arg::P(self.tab.ptr), Arg::P(self.buf.ptr), Arg::I(self.n_experts as i32));
         let (li, ki, ti) = (Arg::I(l as i32), Arg::I(k as i32), Arg::I(t as i32));
@@ -831,7 +1586,7 @@ impl GpuExperts {
         // DSX_T16_GEMV=0: the GEMV before cp.async staging (same launch and output bits; for A/Bs). SM70 has no
         // cp.async: there the plain kernel is picked by the device arch at run time (the env still overrides).
         let old = g.is_pre_sm80() || std::env::var("DSX_T16_GEMV").is_ok_and(|v| v == "0");
-        let gemv = |k2: usize| self.k[if old { ["t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5"] } else { ["t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5"] }[k2 - 3]];
+        let gemv = |k2: usize| self.k[if chat { ["t16d_chat_3", "t16d_chat_4", "t16d_chat_5"] } else if old { ["t16d_gemv0_3", "t16d_gemv0_4", "t16d_gemv0_5"] } else { ["t16d_gemv_3", "t16d_gemv_4", "t16d_gemv_5"] }[k2 - 3]];
         for (role, xp, xd, xs) in [(0, b.xpg, b.xdg, b.xsg), (1, b.xpu, b.xdu, b.xsu)] {
             g.launch(self.k["t16d_prep"], blocks(picks * dim / 256), 128, 0, &[Arg::P(x), Arg::I(0), Arg::P(sel), tab, base, li, e, ki, ti, Arg::I(role), Arg::I(dim as i32), Arg::I(inter as i32), Arg::I(kg as i32), Arg::P(xp), Arg::P(xd), Arg::P(xs)])?;
         }
@@ -942,8 +1697,16 @@ struct DirectReader {
 
 impl DirectReader {
     fn open(g: &crate::gguf::Gguf) -> Result<DirectReader> {
+        #[cfg(unix)]
         use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(unix)]
         const O_DIRECT: i32 = 0o40000; // x86_64 Linux
+        // Windows: FILE_FLAG_NO_BUFFERING, the same contract (sector-aligned offsets, lengths and buffers; 4 KiB covers
+        // 512 B and 4 KiB sectors)
+        #[cfg(windows)]
+        use std::os::windows::fs::OpenOptionsExt;
+        #[cfg(windows)]
+        const O_DIRECT: u32 = 0x2000_0000;
         let mut files = vec![];
         for (p, map) in g.paths.iter().zip(&g.maps) {
             let f = std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(p)?;
@@ -953,7 +1716,11 @@ impl DirectReader {
     }
 
     fn read(&self, src: &[u8], dst: &mut [u8], bounce: &mut AlignedBuf) -> std::io::Result<()> {
+        #[cfg(unix)]
         use std::os::unix::fs::FileExt;
+        // seek_read passes the offset in an OVERLAPPED, so threads sharing the handle do not race on a file position
+        #[cfg(windows)]
+        use std::os::windows::fs::FileExt;
         let p = src.as_ptr() as usize;
         let Some((start, len, f)) = self.files.iter().find(|(s, n, _)| p >= *s && p + src.len() <= s + n) else {
             return Err(std::io::Error::other("range not in the model's files"));
@@ -965,7 +1732,10 @@ impl DirectReader {
         let b = unsafe { std::slice::from_raw_parts_mut(bounce.ptr, a1 - a0) };
         let mut done = 0;
         while done < off + src.len() - a0 {
+            #[cfg(unix)]
             let n = f.read_at(&mut b[done..], (a0 + done) as u64)?;
+            #[cfg(windows)]
+            let n = f.seek_read(&mut b[done..], (a0 + done) as u64)?;
             if n == 0 {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
             }
@@ -999,8 +1769,13 @@ impl Arena {
             }
         }
         let t0 = std::time::Instant::now();
-        let buf = crate::gpu::HostBuf::new(tot.max(1))?;
-        eprintln!("arena: {:.1} GB allocated and pinned in {:.1} s", tot as f64 / 1e9, t0.elapsed().as_secs_f64());
+        // DSX_ARENA_PIN_GB=N: pin only the first N GB (the hottest experts; `which` is in rank order), the rest stays
+        // ordinary RAM (see HostBuf::new_capped); default: pin all of it
+        let pin_max = std::env::var("DSX_ARENA_PIN_GB").ok().and_then(|v| v.parse::<f64>().ok())
+            .map_or(usize::MAX, |g| (g * (1u64 << 30) as f64) as usize);
+        let buf = crate::gpu::HostBuf::new_capped(tot.max(1), pin_max)?;
+        eprintln!("arena: {:.1} GB allocated, {:.1} GB of it pinned, in {:.1} s", tot as f64 / 1e9,
+                  buf.pinned_bytes() as f64 / 1e9, t0.elapsed().as_secs_f64());
         let base = buf.host_ptr() as usize;
         let mut slots = HashMap::new();
         for &(l, e, off) in &take {
@@ -1018,9 +1793,15 @@ impl Arena {
         use rayon::prelude::*;
         let max_mat = take.iter().map(|&(l, e, _)| size(l, e)).max().unwrap_or(0);
         let failed = std::sync::atomic::AtomicBool::new(false);
+        // one set of handles per thread: on Windows threads sharing one unbuffered handle serialize (16 threads, 3 MiB
+        // reads: 4.7 GB/s shared vs 7.4 GB/s one handle each)
+        let reopen = || match &m.src {
+            crate::model::Source::Gguf(g) if direct.is_some() => DirectReader::open(g).ok(),
+            _ => None,
+        };
         take.par_iter().for_each_init(
-            || AlignedBuf::new(max_mat + 2 * DIO_ALIGN),
-            |bounce, &(l, e, off)| {
+            || (AlignedBuf::new(max_mat + 2 * DIO_ALIGN), reopen()),
+            |(bounce, direct), &(l, e, off)| {
                 let x = &m.layers[l].experts[e];
                 let mut o = off;
                 for mm in [&x.gate, &x.up, &x.down] {
@@ -1071,6 +1852,11 @@ impl Arena {
         true
     }
 
+    /// (expert, bytes) of every expert held
+    pub fn sizes(&self) -> Vec<((usize, usize), usize)> {
+        self.slots.read().unwrap().iter().map(|(k, r)| (*k, r.iter().map(|x| x.1).sum())).collect()
+    }
+
     /// experts held
     pub fn len(&self) -> usize {
         self.slots.read().unwrap().len()
@@ -1112,5 +1898,203 @@ mod t16_split_tests {
         for bad in ["4", "0,3", "11,3", "4,10", "a,b", "4,3,2"] {
             assert!(t16_split(86, Some(bad)).is_err(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod swap_containment_tests {
+    use super::{Slot, SwapMachine, SwapOps};
+    use crate::gguf::GType;
+    use anyhow::Result;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct FaultOps {
+        htod_calls: usize,
+        fail_htod_at: Option<usize>,
+        fail_htod_oom: bool,
+        fail_write_entry_at: Option<usize>,
+        write_entry_calls: usize,
+        fail_repack_at: Option<usize>,
+        repack_calls: usize,
+        fail_record_side: bool,
+        fail_side_sync: bool,
+        side_sync_calls: usize,
+        done_ready: bool,
+    }
+
+    impl SwapOps<usize> for FaultOps {
+        fn record(&mut self, _e: usize, side: bool) -> Result<()> {
+            if side && self.fail_record_side {
+                anyhow::bail!("cuEventRecord(side): CUDA error");
+            }
+            Ok(())
+        }
+
+        fn wait(&mut self, _e: usize, _side: bool) -> Result<()> {
+            Ok(())
+        }
+
+        fn htod_side(&mut self, _dst: u64, _src: &[u8]) -> Result<()> {
+            self.htod_calls += 1;
+            if self.fail_htod_at == Some(self.htod_calls) {
+                let err = anyhow::anyhow!("cuMemcpyHtoDAsync: injected failure");
+                return Err(if self.fail_htod_oom { crate::gpu::for_no_memory(err) } else { err });
+            }
+            Ok(())
+        }
+
+        fn write_entry(&mut self, _l: usize, _e: usize, _sl: Option<&Slot>) -> Result<()> {
+            self.write_entry_calls += 1;
+            if self.fail_write_entry_at == Some(self.write_entry_calls) {
+                anyhow::bail!("cuMemcpyHtoDAsync(table): injected failure");
+            }
+            Ok(())
+        }
+
+        fn repack_side(&mut self, _ty: GType, _src: u64, _dst: u64, _rows: usize, _k: usize) -> Result<()> {
+            self.repack_calls += 1;
+            if self.fail_repack_at == Some(self.repack_calls) {
+                anyhow::bail!("cuLaunchKernel(repack): injected failure");
+            }
+            Ok(())
+        }
+
+        fn side_sync(&mut self) -> Result<()> {
+            self.side_sync_calls += 1;
+            if self.fail_side_sync {
+                anyhow::bail!("cuStreamSynchronize(side): injected failure");
+            }
+            Ok(())
+        }
+
+        fn done(&mut self, _e: usize) -> Result<bool> {
+            Ok(self.done_ready)
+        }
+    }
+
+    fn sample_slot(base: u64) -> Slot {
+        Slot { gate: base, up: base + 64, down: base + 128, gu: GType::Q2_0, dn: GType::Q2_0 }
+    }
+
+    #[test]
+    fn b5_r1_begin_swap_syncs_side_stream_on_error_and_quarantines_when_sync_fails() {
+        let raw = [&[1u8; 8][..], &[2u8; 8][..], &[3u8; 8][..]];
+
+        // Case 1: htod_side #1 submits side DMA, #2 fails with OOM, cleanup side_sync() SUCCEEDS.
+        let mut slots = HashMap::from([((0, 0), sample_slot(0x1000))]);
+        let mut m = SwapMachine::new(vec![(0x2000, 128, 1)], 0);
+        let mut ops = FaultOps { fail_htod_at: Some(2), fail_htod_oom: true, ..Default::default() };
+        let se = m.begin_swap(&mut slots, &mut ops, 16, 16, (0, 0), (0, 1), raw).unwrap_err();
+        assert!(se.side_submitted);
+        assert_eq!(se.evicted_victim, None);
+        assert_eq!(ops.side_sync_calls, 1, "cleanup must synchronize side stream after DMA submission");
+        assert!(!se.must_quarantine_source, "verified side_sync allows caller to release pinned source");
+        assert!(!se.fatal_poison, "pre-eviction OOM with verified side_sync stays recoverable");
+        assert!(!m.is_side_dirty());
+        assert!(!m.is_poisoned());
+        assert_eq!(m.swap_room(), 1, "staging slot returned after verified side_sync");
+        assert!(slots.contains_key(&(0, 0)), "victim remains GPU-resident on pre-eviction error");
+
+        // Case 2: htod_side #1 submits side DMA, #2 fails, AND cleanup side_sync() FAILS.
+        let mut slots2 = HashMap::from([((0, 0), sample_slot(0x1000))]);
+        let mut m2 = SwapMachine::new(vec![(0x2000, 128, 1)], 0);
+        let mut ops2 = FaultOps { fail_htod_at: Some(2), fail_side_sync: true, ..Default::default() };
+        let se2 = m2.begin_swap(&mut slots2, &mut ops2, 16, 16, (0, 0), (0, 1), raw).unwrap_err();
+        assert!(se2.side_submitted);
+        assert_eq!(ops2.side_sync_calls, 1);
+        assert!(se2.must_quarantine_source, "failed side_sync MUST quarantine pinned source");
+        assert!(se2.fatal_poison, "failed side_sync MUST latch fatal poison");
+        assert!(m2.is_side_dirty());
+        assert!(m2.is_poisoned());
+        assert_eq!(m2.swap_room(), 0, "staging slot must NOT be recycled after failed side_sync");
+
+        // Case 3: Phase 1 succeeds (all 3 htod_side submitted), table write_entry(None) fails.
+        let mut slots3 = HashMap::from([((0, 0), sample_slot(0x1000))]);
+        let mut m3 = SwapMachine::new(vec![(0x2000, 128, 1)], 0);
+        let mut ops3 = FaultOps { fail_write_entry_at: Some(1), fail_side_sync: true, ..Default::default() };
+        let se3 = m3.begin_swap(&mut slots3, &mut ops3, 16, 16, (0, 0), (0, 1), raw).unwrap_err();
+        assert!(se3.side_submitted);
+        assert_eq!(se3.evicted_victim, None);
+        assert_eq!(ops3.side_sync_calls, 1, "write_entry failure after Phase 1 must sync side stream");
+        assert!(se3.must_quarantine_source);
+        assert!(se3.fatal_poison);
+    }
+
+    #[test]
+    fn b4_b5_r2_cancel_swap_removes_pending_even_when_side_sync_fails() {
+        let raw = [&[1u8; 8][..], &[2u8; 8][..], &[3u8; 8][..]];
+        let mut slots = HashMap::from([((0, 0), sample_slot(0x1000))]);
+        let mut m = SwapMachine::new(vec![(0x2000, 128, 1)], 0);
+        let mut ops = FaultOps { done_ready: true, ..Default::default() };
+        assert!(m.begin_swap(&mut slots, &mut ops, 16, 16, (0, 0), (0, 1), raw).unwrap());
+        assert!(m.is_pending(0, 1));
+        assert!(m.is_side_dirty());
+
+        // Inject side_sync failure during cancel_swap: Pending entry MUST still be removed!
+        ops.fail_side_sync = true;
+        let err = m.cancel_swap(&mut ops, (0, 1));
+        assert!(err.is_err());
+        assert!(!m.is_pending(0, 1), "Pending entry must be removed even when side_sync fails");
+        assert!(m.is_poisoned());
+        assert!(m.is_side_dirty());
+        assert_eq!(m.swap_room(), 0);
+
+        // Even if side_sync later succeeds, commit_ready_detailed must NEVER commit (0, 1).
+        ops.fail_side_sync = false;
+        let cr = m.commit_ready_detailed(&mut slots, &mut ops, false);
+        assert!(cr.committed.is_empty());
+        assert!(cr.err.is_some());
+        assert!(!slots.contains_key(&(0, 1)), "cancelled expert must never become resident");
+    }
+
+    #[test]
+    fn b4_b5_r2_untracked_post_eviction_side_dirty_forces_sync_on_commit_ready_all() {
+        let raw = [&[1u8; 8][..], &[2u8; 8][..], &[3u8; 8][..]];
+        let mut slots = HashMap::from([((0, 0), sample_slot(0x1000))]);
+        let mut m = SwapMachine::new(vec![(0x2000, 128, 1)], 0);
+        let mut ops = FaultOps {
+            fail_record_side: true,
+            fail_side_sync: true,
+            ..Default::default()
+        };
+
+        // Repacks launch on side stream after eviction, then record(ev, true) fails and cleanup sync fails:
+        // there is NO Pending entry, yet side-stream work is still unsynchronized (`side_dirty == true`).
+        let se = m.begin_swap(&mut slots, &mut ops, 16, 16, (0, 0), (0, 1), raw).unwrap_err();
+        assert_eq!(se.evicted_victim, Some((0, 0)));
+        assert!(se.must_quarantine_source);
+        assert!(se.fatal_poison);
+        assert!(!m.is_pending(0, 1), "no Pending record was created");
+        assert!(m.is_side_dirty(), "side_dirty must stay true until a verified side_sync");
+        assert!(m.can_release_chunk().is_err(), "chunk release must refuse while side_dirty is true");
+
+        // Even with empty `pending`, `commit_ready_detailed(all = true)` MUST call `side_sync()`!
+        let syncs_before = ops.side_sync_calls;
+        ops.fail_side_sync = false;
+        let cr = m.commit_ready_detailed(&mut slots, &mut ops, true);
+        assert_eq!(ops.side_sync_calls, syncs_before + 1, "commit_ready(all=true) must sync when side_dirty is true even with empty pending");
+        assert!(!m.is_side_dirty(), "verified side_sync clears side_dirty");
+        assert!(cr.committed.is_empty());
+        assert!(cr.err.is_some(), "poisoned swapper still reports fatal error");
+    }
+
+    #[test]
+    fn b4_b5_r2_commit_ready_detailed_preserves_partial_commits_and_error() {
+        let raw = [&[1u8; 8][..], &[2u8; 8][..], &[3u8; 8][..]];
+        let mut slots = HashMap::from([
+            ((0, 0), sample_slot(0x1000)),
+            ((0, 1), sample_slot(0x1200)),
+        ]);
+        let mut m = SwapMachine::new(vec![(0x2000, 128, 1), (0x2100, 128, 2)], 0);
+        let mut ops = FaultOps { done_ready: true, ..Default::default() };
+        assert!(m.begin_swap(&mut slots, &mut ops, 16, 16, (0, 0), (0, 2), raw).unwrap());
+        assert!(m.begin_swap(&mut slots, &mut ops, 16, 16, (0, 1), (0, 3), raw).unwrap());
+        // write_entry_calls is 2 so far (2 evictions); fail on the 4th write_entry (2nd commit).
+        ops.fail_write_entry_at = Some(4);
+        let cr = m.commit_ready_detailed(&mut slots, &mut ops, false);
+        assert_eq!(cr.committed.len(), 1, "first committed expert must still be reported");
+        assert!(cr.err.is_some(), "second commit's error must NOT be swallowed");
+        assert!(m.is_poisoned());
     }
 }

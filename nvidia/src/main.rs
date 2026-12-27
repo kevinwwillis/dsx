@@ -86,7 +86,7 @@ enum Cmd {
         ctx: usize,
         #[arg(long = "main-gb", value_name = "GB", default_value_t = -1.5, allow_negative_numbers = true)]
         gpu0_gb: f64,
-        #[arg(long = "aux-gb", value_name = "GB", default_value_t = -1.0, allow_negative_numbers = true)]
+        #[arg(long = "aux-gb", value_name = "GB", default_value_t = -0.25, allow_negative_numbers = true)]
         gpu1_gb: f64,
         #[arg(long, default_value_t = 0.0)]
         arena_gb: f64,
@@ -124,7 +124,7 @@ enum Cmd {
         chunk: usize,
         #[arg(long = "main-gb", alias = "gpu0-gb", value_name = "GB", default_value_t = -1.5, allow_negative_numbers = true)]
         gpu0_gb: f64,
-        #[arg(long = "aux-gb", alias = "gpu1-gb", value_name = "GB", default_value_t = -1.0, allow_negative_numbers = true)]
+        #[arg(long = "aux-gb", alias = "gpu1-gb", value_name = "GB", default_value_t = -0.25, allow_negative_numbers = true)]
         gpu1_gb: f64,
         #[arg(long, default_value_t = 0.0)]
         arena_gb: f64,
@@ -185,7 +185,7 @@ enum Cmd {
         topk: usize,
         #[arg(long = "main-gb", alias = "gpu0-gb", value_name = "GB", default_value_t = -1.5, allow_negative_numbers = true)]
         gpu0_gb: f64,
-        #[arg(long = "aux-gb", alias = "gpu1-gb", value_name = "GB", default_value_t = -1.0, allow_negative_numbers = true)]
+        #[arg(long = "aux-gb", alias = "gpu1-gb", value_name = "GB", default_value_t = -0.25, allow_negative_numbers = true)]
         gpu1_gb: f64,
         #[arg(long, default_value_t = 0.0)]
         arena_gb: f64,
@@ -222,7 +222,7 @@ enum Cmd {
         continuation: PathBuf,
         #[arg(long = "main-gb", alias = "gpu0-gb", value_name = "GB", default_value_t = -1.5, allow_negative_numbers = true)]
         gpu0_gb: f64,
-        #[arg(long = "aux-gb", alias = "gpu1-gb", value_name = "GB", default_value_t = -1.0, allow_negative_numbers = true)]
+        #[arg(long = "aux-gb", alias = "gpu1-gb", value_name = "GB", default_value_t = -0.25, allow_negative_numbers = true)]
         gpu1_gb: f64,
         #[arg(long, default_value_t = 0.0)]
         arena_gb: f64,
@@ -294,7 +294,7 @@ enum Cmd {
         /// headroom; the main GPU is the best-linked one)
         #[arg(long = "main-gb", alias = "gpu0-gb", value_name = "GB", default_value_t = -1.5, allow_negative_numbers = true)]
         gpu0_gb: f64,
-        #[arg(long = "aux-gb", alias = "gpu1-gb", value_name = "GB", default_value_t = -1.0, allow_negative_numbers = true)]
+        #[arg(long = "aux-gb", alias = "gpu1-gb", value_name = "GB", default_value_t = -0.25, allow_negative_numbers = true)]
         gpu1_gb: f64,
         #[arg(long, default_value_t = 0.0)]
         arena_gb: f64,
@@ -513,12 +513,13 @@ fn main() -> Result<()> {
                 })
                 .collect::<Result<_>>()?;
             let t0 = Instant::now();
-            let m = load(&model, engram.as_deref())?;
+            let m: &'static Model = Box::leak(Box::new(load(&model, engram.as_deref())?));
             let st = dsx::safetensors::SafeTensors::open_prefix(&mtp, "mtp.")?;
-            let ds = dsx::dspark::Dspark::load(&m, &st, &mtp)?;
+            let ds = dsx::dspark::Dspark::load(m, &st, &mtp)?;
             let chunk = if spec { chunk.max(dsx::handoff::MAXT) } else { 0 };
             let need = if gpu { dsx::gpumodel::DsparkGpu::estimate_bytes(&mtp)? } else { 0 };
-            let mut gm = dsx::gpumodel::GpuModel::with_placement_draft(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank }, need)?;
+            let mut gm = dsx::gpumodel::GpuModel::with_placement_draft(m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank }, need)?;
+            gm.init_engram_persist()?;
             let pb = gm.pb.take();
             gm.capture_hidden(&ds.targets)?;
             let mut dg = if gpu {
@@ -533,12 +534,12 @@ fn main() -> Result<()> {
             for (pname, ids) in &prompts {
                 gm.reset();
                 let cpu_ref = !gpu || check_cpu > 0;
-                let mut dst = ds.new_state(&m);
+                let mut dst = ds.new_state(m);
                 let mut logits = vec![];
                 for &tok in ids {
                     logits = gm.step(tok)?;
                     if cpu_ref {
-                        ds.observe(&m, &mut dst, &gm.main_hidden()?, gm.pos - 1);
+                        ds.observe(m, &mut dst, &gm.main_hidden()?, gm.pos - 1);
                     }
                     if let Some(dg) = dg.as_mut() {
                         dg.observe(&gm, gm.pos - 1)?;
@@ -558,11 +559,11 @@ fn main() -> Result<()> {
                     let t = Instant::now();
                     let (d, cf) = match dg.as_mut() {
                         Some(dg) => dg.draft(&gm, gm.pos - 1, next)?,
-                        None => ds.draft(&m, &dst, gm.pos - 1, next),
+                        None => ds.draft(m, &dst, gm.pos - 1, next),
                     };
                     t_draft += t.elapsed().as_secs_f64();
                     if gpu && i < check_cpu {
-                        let (dc, cc) = ds.draft(&m, &dst, gm.pos - 1, next);
+                        let (dc, cc) = ds.draft(m, &dst, gm.pos - 1, next);
                         cmp_n += 1;
                         cmp_same += (dc == d) as usize;
                         cmp_lead += dc.iter().zip(&d).take_while(|(a, b)| a == b).count();
@@ -577,7 +578,7 @@ fn main() -> Result<()> {
                     logits = gm.step(next)?;
                     t_step += t.elapsed().as_secs_f64();
                     if cpu_ref && (!gpu || seq.len() < check_cpu) {
-                        ds.observe(&m, &mut dst, &gm.main_hidden()?, gm.pos - 1);
+                        ds.observe(m, &mut dst, &gm.main_hidden()?, gm.pos - 1);
                     }
                     if let Some(dg) = dg.as_mut() {
                         dg.observe(&gm, gm.pos - 1)?;
@@ -700,9 +701,11 @@ fn main() -> Result<()> {
             } else {
                 ids.split(',').map(|x| x.trim().parse().unwrap()).collect()
             };
-            let m = load(&model, engram.as_deref())?;
-            let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank: rank.clone() })?;
-            let pb = gm.pb.take().unwrap();
+            let m: &'static Model = Box::leak(Box::new(load(&model, engram.as_deref())?));
+            let mut gm = dsx::gpumodel::GpuModel::with_placement(m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank: rank.clone() })?;
+            gm.init_engram_persist()?;
+            let pb = gm.take_prefill_bufs()?;
+            gm.memledger_dump("loaded");
             // chunk plan: the final chunk must hold the decoder cone (19 x 128 tokens, more with --loop) or the whole prompt
             let cone = gm.cone();
             let total = ids.len();
@@ -726,6 +729,11 @@ fn main() -> Result<()> {
                 eprintln!("prefill chunk {a}..{b}: {:.2} s", tc.elapsed().as_secs_f64());
                 if let Some(l) = r { logits = l; }
             }
+            gm.pb = Some(pb);
+            if spec == 0 && bench_verify == 0 && check_verify == 0 && gm.reclaim_prefill_active() {
+                let restored = gm.reclaim_prefill_bufs()?;
+                eprintln!("decode prefill reclaim: restored {restored} GPU experts before generation");
+            }
             let tp = t0.elapsed().as_secs_f64();
             println!("prefill {total} tokens in {tp:.2} s ({:.0} tok/s); next top5 {:?}", total as f64 / tp, top(&logits, 5));
             if let Some(p) = &gm.prof {
@@ -733,6 +741,7 @@ fn main() -> Result<()> {
                     println!("  {k:<28} {:.2} s", v);
                 }
             }
+            gm.memledger_dump("after-prompt");
             let mut out = vec![];
             // --spec: rewind here afterwards and decode the same tokens speculatively
             let after_prompt = if spec > 0 { Some((gm.snapshot()?, logits.clone())) } else { None };
@@ -757,6 +766,7 @@ fn main() -> Result<()> {
                 }
             }
             let el = td.elapsed().as_secs_f64();
+            gm.memledger_dump("after-decode");
             let (p1, c1) = gm.cpu_picks();
             println!(
                 "decode {n} tokens in {el:.2} s ({:.2} tok/s); CPU experts busy {:.1} ms/token, {:.1}% of picks on the CPU; GPU0 expert swaps {} ({:.2} ms/token host)",
@@ -790,7 +800,13 @@ fn main() -> Result<()> {
                     100.0 * p[1] as f64 / p[0] as f64, 100.0 * p[2] as f64 / p[0] as f64, 100.0 * p[3] as f64 / p[0] as f64, 100.0 * p[4] as f64 / p[3].max(1) as f64);
             }
             println!("generated: {out:?}");
+            if spec > 0 && std::env::var("DSX_SPEC_CAUSAL").is_ok_and(|v| v.trim() == "1") {
+                // the S1 / S2 gates of the one-conversation verifier, on the same prompt
+                let (snap, lg) = after_prompt.unwrap();
+                return spec_causal_gates(&mut gm, &snap, &lg, n, &out, el);
+            }
             if spec > 0 {
+                let pb = gm.take_prefill_bufs()?;
                 // the same prompt again, speculatively: drafts from the context, verified in one pass, the rest rewound
                 let (snap, lg) = after_prompt.unwrap();
                 gm.restore(&snap)?;
@@ -878,6 +894,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             if bench_verify > 0 {
+                let pb = gm.take_prefill_bufs()?;
                 // the same tokens again, T at a time: what one speculative verify pass costs next to a decode step
                 let mut times = vec![];
                 if let Some(p) = gm.prof.as_mut() {
@@ -901,8 +918,9 @@ fn main() -> Result<()> {
             }
             if check_verify > 0 {
                 drop(gm);
-                let mut g2 = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank: rank.clone() })?;
-                let pb2 = g2.pb.take().unwrap();
+                let mut g2 = dsx::gpumodel::GpuModel::with_placement(m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank: rank.clone() })?;
+                g2.init_engram_persist()?;
+                let pb2 = g2.take_prefill_bufs()?;
                 for (i, &(a, b)) in bounds.iter().enumerate() {
                     g2.prefill_chunk(&pb2, &ids[a..b], i + 1 == bounds.len())?;
                 }
@@ -915,7 +933,8 @@ fn main() -> Result<()> {
             }
             if check {
                 drop(gm);
-                let mut g2 = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: 0, rank: rank.clone() })?;
+                let mut g2 = dsx::gpumodel::GpuModel::with_placement(m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: 0, rank: rank.clone() })?;
+                g2.init_engram_persist()?;
                 let mut l2 = vec![];
                 for &t in &ids { l2 = g2.step(t)?; }
                 let maxd = l2.iter().zip(&logits).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
@@ -978,8 +997,9 @@ fn main() -> Result<()> {
             let toks: Vec<u32> = rd("heldout.i32")?.chunks(4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as u32).collect();
             let tidx: Vec<i32> = rd("teacher_idx.i32")?.chunks(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
             let tlp: Vec<f32> = rd("teacher_lp.f32")?.chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-            let m = load(&model, engram.as_deref())?;
-            let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, len + 64, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: len, rank })?;
+            let m: &'static Model = Box::leak(Box::new(load(&model, engram.as_deref())?));
+            let mut gm = dsx::gpumodel::GpuModel::with_placement(m, -1, len + 64, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: len, rank })?;
+            gm.init_engram_persist()?;
             let (mut nll, mut kl, mut agree, mut cnt) = (0f64, 0f64, 0usize, 0usize);
             let mut rows: Vec<u8> = vec![];
             let watch: Vec<usize> = match &watch {
@@ -1135,16 +1155,17 @@ fn main() -> Result<()> {
             println!("{na} tensors and {} metadata keys match", a.kv.len());
         }
         Cmd::Render { input } => {
-            use deepseek_recipe::request::{ConversionOptions, ProtocolRequest};
+            use deepseek_recipe::request::{ConversionOptions, ModelVersion, ProtocolRequest};
             use deepseek_recipe_encoding::PromptEncoding;
             let enc = deepseek_recipe_encoding::v4::dsv41::DeepseekV41Encoding::new();
+            let opts = ConversionOptions::default().with_model_alias("deepseek-v4.1-flash", ModelVersion::DeepseekV41Flash);
             for line in std::fs::read_to_string(&input)?.lines().filter(|l| !l.trim().is_empty()) {
                 let r: serde_json::Value = serde_json::from_str(line)?;
                 let s = |k: &str| r.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let req = serde_json::json!({"model": "deepseek-v4.1-flash", "reasoning_effort": s("effort"),
                     "messages": [{"role": "system", "content": s("system")}, {"role": "user", "content": s("user")}]});
                 let req: deepseek_recipe::openai::ChatCompletionRequest = serde_json::from_value(req)?;
-                let conv = req.convert(ConversionOptions::default()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let conv = req.convert(opts.clone()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
                 let prompt = enc.render_conversation(&conv.conversation).prompt;
                 anyhow::ensure!(prompt.ends_with("<think>"), "prompt does not open a reasoning block: {:?}", &prompt[prompt.len().saturating_sub(80)..]);
                 let text = format!("{prompt}{}</think>{}<｜end▁of▁sentence｜>", s("reasoning"), s("answer"));
@@ -1153,22 +1174,27 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "cuda")]
         Cmd::Score { model, engram, tokenizer, request, continuation, gpu0_gb, gpu1_gb, arena_gb, rank, prefill_check } => {
-            use deepseek_recipe::request::{ConversionOptions, ProtocolRequest};
-            use deepseek_recipe_encoding::PromptEncoding;
+            use deepseek_recipe::request::{ConversionOptions, ModelVersion, ProtocolRequest};
+            use deepseek_recipe_encoding::{PromptEncoding, TokenizerEncoder};
             let tok = tokenizers::Tokenizer::from_file(&tokenizer).map_err(|e| anyhow::anyhow!("{e}"))?;
             let req: deepseek_recipe::openai::ChatCompletionRequest = serde_json::from_slice(&std::fs::read(&request)?)?;
-            let conv = req.convert(ConversionOptions::default()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            let prompt = deepseek_recipe_encoding::v4::dsv41::DeepseekV41Encoding::new().render_conversation(&conv.conversation).prompt;
+            let opts = ConversionOptions::default().with_model_alias(req.model.clone(), ModelVersion::DeepseekV41Flash);
+            let conv = req.convert(opts).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let rendered = deepseek_recipe_encoding::v4::dsv41::DeepseekV41Encoding::new().render_conversation(&conv.conversation);
+            let prompt = &rendered.prompt;
             eprintln!("thinking={} effort={:?}; prompt tail: {:?}", conv.conversation.thinking_mode, conv.conversation.reasoning_effort, &prompt[prompt.len().saturating_sub(300)..]);
+            // the prompt as the server encodes it (template control tokens by id, message text as plain text); the
+            // continuation is model output, so its </think> and end-of-sentence spellings are the real tokens
             let enc = |t: &str| tok.encode(t, false).map(|e| e.get_ids().to_vec()).map_err(|e| anyhow::anyhow!("{e}"));
-            let mut ids = enc(&prompt)?;
+            let mut ids = deepseek_recipe_encoding::PromptTokenizer::new(&tok).encode_ids(prompt, &rendered.special_ranges).map_err(|e| anyhow::anyhow!("{e}"))?;
             let np = ids.len();
             ids.extend(enc(&std::fs::read_to_string(&continuation)?)?);
             let end_think = tok.token_to_id("</think>").unwrap_or(u32::MAX) as usize;
             eprintln!("{np} prompt + {} continuation tokens; </think> = {end_think}", ids.len() - np);
-            let m = load(&model, engram.as_deref())?;
+            let m: &'static Model = Box::leak(Box::new(load(&model, engram.as_deref())?));
             let chunk = prefill_check.max(4096);
-            let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ids.len() + 64, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank })?;
+            let mut gm = dsx::gpumodel::GpuModel::with_placement(m, -1, ids.len() + 64, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: chunk, rank })?;
+            gm.init_engram_persist()?;
             let lsm = |l: &[f32]| {
                 let mx = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
                 let lse = mx + l.iter().map(|&v| (v as f64 - mx).exp()).sum::<f64>().ln();
@@ -1204,10 +1230,11 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "cuda")]
         Cmd::Cmp { model, engram, ids, ctx, no_ref, n, gpu0_gb, gpu1_gb, arena_gb } => {
-            let m = load(&model, engram.as_deref())?;
-            let mut gm = dsx::gpumodel::GpuModel::with_placement(&m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: 0, rank: None })?;
+            let m: &'static Model = Box::leak(Box::new(load(&model, engram.as_deref())?));
+            let mut gm = dsx::gpumodel::GpuModel::with_placement(m, -1, ctx, dsx::gpumodel::Placement { gpu0_gb, aux_gb: gpu1_gb, arena_gb, prefill_chunk: 0, rank: None })?;
+            gm.init_engram_persist()?;
             let t_all = Instant::now();
-            let mut st = RefState::new(&m);
+            let mut st = RefState::new(m);
             let mut toks = ids.clone();
             let mut i = 0;
             while i < toks.len() {
@@ -1306,4 +1333,366 @@ fn bench_gemv(iters: usize) -> Result<()> {
     }
     println!("gemv-json {}", serde_json::Value::Array(out));
     Ok(())
+}
+
+/// Thresholds of the plain-decode comparison in `spec_causal_gates`. The greedy tokens are an exact gate: any token
+/// that differs from plain `step` decode fails, whatever the logit gap. The logits themselves are a tolerance (the
+/// pass kernels sum in another order than the one-row kernels): `DSX_SPEC_GATE_KL` (mean KL in nats, default 1e-3),
+/// `DSX_SPEC_GATE_KL_MAX` (largest KL at one position, default 1e-2). `DSX_SPEC_GATE_TIE` (default 0.05) is a
+/// diagnostic only: the logit gap under which a differing token is described as a near-tie in the report. It never
+/// lets a differing token pass.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpecGates {
+    kl_mean: f64,
+    kl_max: f64,
+    tie: f32,
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl SpecGates {
+    fn parse(get: impl Fn(&str) -> Option<String>) -> SpecGates {
+        let num = |k: &str, d: f64| get(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(d);
+        SpecGates { kl_mean: num("DSX_SPEC_GATE_KL", 1e-3), kl_max: num("DSX_SPEC_GATE_KL_MAX", 1e-2), tie: num("DSX_SPEC_GATE_TIE", 0.05) as f32 }
+    }
+}
+
+/// What `spec_causal_gates` measured; `failures` lists every gate that did not hold (the process then exits non-zero).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SpecGateReport {
+    /// logit values that differ between the two dummy-draft reference runs (must be 0)
+    dummy_bits: usize,
+    /// tokens that differ between them (must be 0)
+    dummy_toks: usize,
+    /// S2 runs (T x mode) with any differing logit value, accepted count or continuation (must be 0)
+    s2_failed: usize,
+    /// greedy choices taken on the GPU that differ from the reference's tokens, over the S1 runs (must be 0)
+    argmax_wrong: usize,
+    /// invalid numbers in any compared row (must be false)
+    nonfinite: bool,
+    /// against plain `step`: positions compared, mean and largest KL(plain || pass), largest logit difference
+    plain_rows: usize,
+    plain_kl_mean: f64,
+    plain_kl_max: f64,
+    plain_maxdiff: f32,
+    /// tokens the plain run and the reference share from the start, of `n`; the plain logit gap between the two
+    /// choices where they part (None: they never part)
+    same: usize,
+    n: usize,
+    part_gap: Option<f32>,
+    /// median ms: a plain `step_argmax`, a T = 4 pass (None: no T = 4 pass ran)
+    step_ms: f64,
+    t4_ms: Option<f64>,
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl SpecGateReport {
+    /// Every greedy token of the reference is the plain `step` run's token.
+    fn greedy_exact(&self) -> bool {
+        self.same == self.n
+    }
+
+    /// Diagnostic for a differing token: the plain logit gap between the two choices, and whether it is under the
+    /// near-tie mark. Words only: `failures` fails a differing token at any gap.
+    fn part_note(&self, g: &SpecGates) -> String {
+        match self.part_gap {
+            Some(gap) if gap <= g.tie => format!("plain logit gap {gap:.4} <= {:.4} (DSX_SPEC_GATE_TIE): a near-tie, still a failure", g.tie),
+            Some(gap) => format!("plain logit gap {gap:.4} > {:.4} (DSX_SPEC_GATE_TIE): not a near-tie", g.tie),
+            None => "plain logit gap unknown".into(),
+        }
+    }
+
+    /// Every gate that failed, in words. S1 (pass time) is reported but is a measurement of this machine and run:
+    /// it fails the process only with `strict_s1` (`DSX_SPEC_GATE_S1=1`).
+    fn failures(&self, g: &SpecGates, strict_s1: bool) -> Vec<String> {
+        let mut f = vec![];
+        if self.dummy_bits > 0 || self.dummy_toks > 0 {
+            f.push(format!("rollback: a kept row depends on the dropped draft ({} logit values, {} tokens differ between two dummies)", self.dummy_bits, self.dummy_toks));
+        }
+        if self.s2_failed > 0 {
+            f.push(format!("S2 same-kernel parity: {} run(s) differ from one token at a time", self.s2_failed));
+        }
+        if self.argmax_wrong > 0 {
+            f.push(format!("GPU argmax: {} greedy choice(s) differ from the reference", self.argmax_wrong));
+        }
+        if self.nonfinite {
+            f.push("non-finite logits in a compared row".into());
+        }
+        if self.plain_rows == 0 {
+            f.push("plain step: no position could be compared".into());
+        }
+        if !(self.plain_kl_mean <= g.kl_mean) {
+            f.push(format!("plain step: mean KL {:.3e} > {:.3e} (DSX_SPEC_GATE_KL)", self.plain_kl_mean, g.kl_mean));
+        }
+        if !(self.plain_kl_max <= g.kl_max) {
+            f.push(format!("plain step: largest KL {:.3e} > {:.3e} (DSX_SPEC_GATE_KL_MAX)", self.plain_kl_max, g.kl_max));
+        }
+        // exact: a differing greedy token fails at any logit gap (the gap is reported, it excuses nothing)
+        if !self.greedy_exact() {
+            f.push(format!("plain step: exact greedy match failed, tokens part after {} of {} ({})", self.same, self.n, self.part_note(g)));
+        }
+        if strict_s1 {
+            match self.t4_ms {
+                Some(ms) if ms <= 1.65 * self.step_ms => {}
+                Some(ms) => f.push(format!("S1: a T=4 pass takes {:.3}x a step (> 1.65x)", ms / self.step_ms)),
+                None => f.push("S1: no T=4 pass ran".into()),
+            }
+        }
+        f
+    }
+}
+
+/// `dsx gpu --spec N` with `DSX_SPEC_CAUSAL=1`: the gates of `GpuModel::verify_step_causal` / `spec_commit` on the
+/// prompt just read (`snap`, next-token logits `lg`), against the `n` plain greedy tokens `plain` (`plain_s` seconds).
+/// Any gate that does not hold is an error: the process exits non-zero (`SpecGateReport::failures`).
+///
+/// * Reference: greedy decode through 2-row passes that keep 1 (the second row is a dummy), i.e. one token at a time
+///   through the pass's own kernels. A second dummy must give the same bits (a kept row never depends on a dropped one).
+/// * S2, same-kernel parity: for T = 2..=limit, passes whose drafts are the reference's own continuation, and passes
+///   with every accepted count 0..T-1 in turn (the rest corrupted): every kept row's logits must equal the
+///   reference's bit for bit, and the tokens must be the reference's.
+/// * Against plain `step` (the one-row kernels sum in another order, so this is a tolerance): mean and largest
+///   KL(plain || pass) and the largest logit difference over the positions both runs share. Thresholds: `SpecGates`.
+/// * Against plain `step`, exact greedy match: every token of the reference must be the plain run's token. A single
+///   differing token fails, at any logit gap; the gap between the two choices is printed as a diagnostic only.
+/// * S1: median ms per pass (greedy choices on the GPU, as the server runs it) next to the median `step_argmax`;
+///   those choices must be the reference's tokens. The time is reported; `DSX_SPEC_GATE_S1=1` makes > 1.65x at T = 4
+///   an error too.
+#[cfg(feature = "cuda")]
+fn spec_causal_gates(gm: &mut dsx::gpumodel::GpuModel, snap: &dsx::gpumodel::Snapshot, lg: &[f32], n: usize, plain: &[u32], plain_s: f64) -> Result<()> {
+    let limit = gm.spec_causal_limit();
+    anyhow::ensure!(limit >= 2, "verify passes are unavailable (DSX_SPEC_CAUSAL=1 must be set at load; needs the CPU expert worker and fast expert stores, no --loop, no DSX_TAIL_SKIP, no DSX_DEFER with DSX_DEFER_MULTI=0)");
+    anyhow::ensure!(n >= 1 && plain.len() == n, "nothing was decoded to compare with");
+    let gates = SpecGates::parse(|k| std::env::var(k).ok());
+    let strict_s1 = std::env::var("DSX_SPEC_GATE_S1").is_ok_and(|v| v.trim() == "1");
+    let mut rep = SpecGateReport { n, ..Default::default() };
+    let first = top(lg, 1)[0].0;
+    let bits_differ = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        if v.is_empty() { 0.0 } else { v[v.len() / 2] }
+    };
+    // reference: one token per 2-row pass, second row dropped
+    let mut reference: Vec<(Vec<u32>, Vec<Vec<f32>>)> = vec![];
+    for dummy in [11u32, 4242] {
+        gm.restore(snap)?;
+        let (mut toks, mut rows, mut next) = (vec![], vec![], first);
+        for _ in 0..n {
+            toks.push(next);
+            let mut r = gm.verify_step_causal(&[next, dummy], true)?;
+            gm.spec_commit(1)?;
+            rep.nonfinite |= r.nonfinite[0];
+            let l = r.logits.swap_remove(0);
+            next = top(&l, 1)[0].0;
+            rows.push(l);
+        }
+        reference.push((toks, rows));
+    }
+    let (ref_toks, ref_rows) = &reference[0];
+    rep.dummy_bits = ref_rows.iter().zip(&reference[1].1).map(|(a, b)| bits_differ(a, b)).sum();
+    rep.dummy_toks = ref_toks.iter().zip(&reference[1].0).filter(|(a, b)| a != b).count();
+    println!("spec-causal rollback: dummies 11 vs 4242: {} of {n} tokens differ, {} logit values differ (0 and 0 = a kept row is independent of the dropped one) -> {}",
+        rep.dummy_toks, rep.dummy_bits, if rep.dummy_bits == 0 && rep.dummy_toks == 0 { "PASS" } else { "FAIL" });
+    // against plain decode (other kernels): a tolerance
+    {
+        gm.restore(snap)?;
+        rep.same = plain.iter().zip(ref_toks).take_while(|(a, b)| a == b).count();
+        let mut kl_sum = 0f64;
+        for i in 0..rep.same {
+            let l = gm.step(plain[i])?;
+            let r = &ref_rows[i];
+            rep.nonfinite |= l.iter().any(|v| !v.is_finite());
+            rep.plain_maxdiff = l.iter().zip(r).map(|(a, b)| (a - b).abs()).fold(rep.plain_maxdiff, f32::max);
+            let lsm = |v: &[f32]| {
+                let mx = v.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let lse = mx + v.iter().map(|&x| (x as f64 - mx).exp()).sum::<f64>().ln();
+                v.iter().map(|&x| x as f64 - lse).collect::<Vec<f64>>()
+            };
+            let (p, q) = (lsm(&l), lsm(r));
+            let kl: f64 = p.iter().zip(&q).map(|(a, b)| a.exp() * (a - b)).sum();
+            kl_sum += kl;
+            rep.plain_kl_max = rep.plain_kl_max.max(kl);
+            rep.plain_rows += 1;
+            // these logits choose token i + 1: where the two runs part, how far apart their choices are for plain
+            if i + 1 == rep.same && rep.same < n {
+                rep.part_gap = Some(l[plain[rep.same] as usize] - l[ref_toks[rep.same] as usize]);
+            }
+        }
+        rep.plain_kl_mean = if rep.plain_rows > 0 { kl_sum / rep.plain_rows as f64 } else { f64::INFINITY };
+        // the exact gate: the greedy tokens (no tolerance)
+        println!("spec-causal vs plain step, exact greedy match: same tokens for the first {}/{n} -> {}", rep.same, if rep.greedy_exact() { "PASS".to_string() } else { format!("FAIL ({})", rep.part_note(&gates)) });
+        // the tolerance diagnostics: the logits (other kernels, another summation order)
+        let kl_ok = rep.plain_rows > 0 && rep.plain_kl_mean <= gates.kl_mean && rep.plain_kl_max <= gates.kl_max;
+        println!("spec-causal vs plain step, logits (tolerance): over {} positions mean KL(plain || pass) {:.3e} (limit {:.1e}), largest {:.3e} (limit {:.1e}), max |logit diff| {:.6} -> {}",
+            rep.plain_rows, rep.plain_kl_mean, gates.kl_mean, rep.plain_kl_max, gates.kl_max, rep.plain_maxdiff, if kl_ok { "PASS" } else { "FAIL" });
+    }
+    // S2: kept prefixes of real passes against the reference, bit for bit
+    for t in 2..=limit {
+        for mode in ["all accepted", "every accepted count"] {
+            gm.restore(snap)?;
+            let (mut at, mut passes, mut bad_bits, mut bad_toks, mut cycle) = (0usize, 0usize, 0usize, 0usize, 0usize);
+            while at + t <= n {
+                // rows: the reference token at `at`, then drafts (its continuation); corrupt from `good` on
+                let good = if mode == "all accepted" { t - 1 } else { cycle % t };
+                cycle += 1;
+                let mut toks: Vec<u32> = ref_toks[at..at + t].to_vec();
+                for d in toks.iter_mut().skip(1 + good) {
+                    *d = if *d == 7 { 8 } else { 7 };
+                }
+                let r = gm.verify_step_causal(&toks, true)?;
+                let accepted = (0..t - 1).take_while(|&i| r.argmax[i] == toks[i + 1]).count();
+                if accepted != good {
+                    bad_toks += 1;
+                }
+                let kept = 1 + accepted.min(good);
+                gm.spec_commit(kept)?;
+                for i in 0..kept {
+                    bad_bits += bits_differ(&r.logits[i], &ref_rows[at + i]);
+                    rep.nonfinite |= r.nonfinite[i];
+                }
+                at += kept;
+                passes += 1;
+            }
+            // and one-token passes continue from the committed state as from the reference's
+            let mut tail_bits = 0usize;
+            let tail = (n - at).min(8);
+            for i in 0..tail {
+                let r = gm.verify_step_causal(&[ref_toks[at + i], 11], true)?;
+                gm.spec_commit(1)?;
+                tail_bits += bits_differ(&r.logits[0], &ref_rows[at + i]);
+            }
+            let ok = passes > 0 && bad_bits == 0 && bad_toks == 0 && tail_bits == 0;
+            rep.s2_failed += usize::from(!ok);
+            println!("spec-causal S2 T={t} ({mode}): {passes} passes, {at} tokens kept; logit values differing from the reference {bad_bits}, passes with another accepted count {bad_toks}, differing in the next {tail} one-token passes {tail_bits} -> {}", if ok { "PASS" } else { "FAIL" });
+        }
+    }
+    // S1: pass time next to a plain step, greedy choices on the GPU for both
+    gm.restore(snap)?;
+    let mut step_ms = vec![];
+    let mut next = first;
+    for i in 0..n {
+        let t0 = Instant::now();
+        next = gm.step_argmax(next)?;
+        step_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        // (the plain kernels may part from the reference: time what the reference decodes)
+        if i + 1 < n {
+            next = ref_toks[i + 1];
+        }
+    }
+    rep.step_ms = median(&mut step_ms);
+    println!("spec-causal S1: plain step_argmax median {:.2} ms ({:.2} ms mean with logits download in the plain run)", rep.step_ms, plain_s * 1e3 / n as f64);
+    for t in 2..=limit {
+        gm.restore(snap)?;
+        let (mut at, mut ms, mut wrong) = (0usize, vec![], 0usize);
+        while at + t <= n {
+            let t0 = Instant::now();
+            let r = gm.verify_step_causal(&ref_toks[at..at + t], false)?;
+            gm.spec_commit(t)?;
+            ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            // every row's choice on the GPU against the reference's next token (the last row's too, where there is one)
+            wrong += (0..t).filter(|&i| at + i + 1 < n && r.argmax[i] != ref_toks[at + i + 1]).count();
+            rep.nonfinite |= r.nonfinite.iter().any(|&b| b);
+            at += t;
+        }
+        rep.argmax_wrong += wrong;
+        if ms.is_empty() {
+            println!("spec-causal S1 T={t}: no pass fits in {n} tokens");
+            continue;
+        }
+        let m = median(&mut ms);
+        if t == 4 {
+            rep.t4_ms = Some(m);
+        }
+        println!("spec-causal S1 T={t}: median {m:.2} ms per pass = {:.3}x a step ({:.2} ms per token when all {t} are kept); {wrong} GPU choices differ from the reference{}",
+            m / rep.step_ms, m / t as f64, if t == 4 { format!(" -> S1 (<= 1.65x) {}", if m <= 1.65 * rep.step_ms { "PASS" } else { "FAIL" }) } else { String::new() });
+    }
+    if let Some(evs) = &gm.evprof_spec {
+        for (t, ev) in evs {
+            let passes = ev.get("steps").copied().unwrap_or(1.0);
+            println!("spec-causal stages, passes of {t} rows ({passes} passes, all of this run):");
+            for (k, v) in ev.iter().filter(|(k, _)| **k != "steps") {
+                println!("  {k:<40} {:.3} ms/pass", v / passes);
+            }
+        }
+    }
+    let failures = rep.failures(&gates, strict_s1);
+    println!("spec-causal same-kernel parity (rollback + S2 + GPU argmax): {}", if rep.dummy_bits + rep.dummy_toks + rep.s2_failed + rep.argmax_wrong == 0 { "PASS" } else { "FAIL" });
+    println!("spec-causal exact greedy match with plain step ({}/{n} tokens): {}", rep.same, if rep.greedy_exact() { "PASS" } else { "FAIL" });
+    if failures.is_empty() {
+        println!("spec-causal gates: PASS");
+        return Ok(());
+    }
+    for f in &failures {
+        println!("spec-causal gate FAILED: {f}");
+    }
+    anyhow::bail!("spec-causal gates: {} failed: {}", failures.len(), failures.join("; "))
+}
+
+#[cfg(test)]
+mod spec_gate_tests {
+    use super::*;
+
+    fn clean() -> SpecGateReport {
+        SpecGateReport { n: 64, same: 64, plain_rows: 64, plain_kl_mean: 1e-6, plain_kl_max: 1e-5, plain_maxdiff: 0.01, step_ms: 20.0, t4_ms: Some(30.0), ..Default::default() }
+    }
+
+    #[test]
+    fn b5_a_clean_report_passes_and_every_failure_is_named() {
+        let g = SpecGates::parse(|_| None);
+        assert_eq!(g, SpecGates { kl_mean: 1e-3, kl_max: 1e-2, tie: 0.05 });
+        assert!(clean().failures(&g, true).is_empty());
+        let fails = |edit: &dyn Fn(&mut SpecGateReport), strict: bool| {
+            let mut r = clean();
+            edit(&mut r);
+            r.failures(&g, strict)
+        };
+        // same-kernel parity: any differing bit, token, accepted count or GPU choice
+        assert!(fails(&|r| r.dummy_bits = 1, false)[0].contains("rollback"));
+        assert!(fails(&|r| r.dummy_toks = 1, false)[0].contains("rollback"));
+        assert!(fails(&|r| r.s2_failed = 1, false)[0].contains("S2"));
+        assert!(fails(&|r| r.argmax_wrong = 1, false)[0].contains("GPU argmax"));
+        assert!(fails(&|r| r.nonfinite = true, false)[0].contains("non-finite"));
+        // plain decode: KL over the limits, NaN, nothing compared
+        assert!(fails(&|r| r.plain_kl_mean = 2e-3, false)[0].contains("mean KL"));
+        assert!(fails(&|r| r.plain_kl_max = 2e-2, false)[0].contains("largest KL"));
+        assert!(fails(&|r| r.plain_kl_mean = f64::NAN, false)[0].contains("mean KL"));
+        assert!(!fails(&|r| { r.plain_rows = 0; r.plain_kl_mean = f64::INFINITY; }, false).is_empty());
+        // exact greedy match: one differing token fails at any logit gap. A 0.01 gap is far under the near-tie mark
+        // (0.05) and fails all the same; the gap only words the report.
+        let near = fails(&|r| { r.same = 40; r.part_gap = Some(0.01); }, false);
+        assert_eq!(near.len(), 1, "a differing token at a 0.01 gap must fail the exact gate: {near:?}");
+        assert!(near[0].contains("exact greedy match failed") && near[0].contains("after 40 of 64") && near[0].contains("still a failure"), "{near:?}");
+        assert!(fails(&|r| { r.same = 40; r.part_gap = Some(0.0); }, false)[0].contains("exact greedy match failed"));
+        assert!(fails(&|r| { r.same = 63; r.part_gap = Some(1e-6); }, false)[0].contains("exact greedy match failed"));
+        assert!(fails(&|r| { r.same = 40; r.part_gap = Some(0.5); }, false)[0].contains("not a near-tie"));
+        assert!(fails(&|r| { r.same = 40; r.part_gap = None; }, false)[0].contains("unknown"));
+        // no setting of the near-tie mark lets a differing token through
+        for tie in [0.0f32, 0.05, 1.0, 1e9, f32::INFINITY] {
+            let mut r = clean();
+            r.same = 40;
+            r.part_gap = Some(0.01);
+            let wide = SpecGates { tie, ..g };
+            assert!(r.failures(&wide, false).iter().any(|f| f.contains("exact greedy match failed")), "tie mark {tie}");
+            assert!(!r.greedy_exact());
+        }
+        assert!(clean().greedy_exact());
+        // S1 is a measurement: an error only when asked for
+        assert!(fails(&|r| r.t4_ms = Some(40.0), false).is_empty());
+        assert!(fails(&|r| r.t4_ms = Some(40.0), true)[0].contains("S1"));
+        assert!(fails(&|r| r.t4_ms = None, true)[0].contains("S1"));
+        // several failures are all reported
+        assert_eq!(fails(&|r| { r.s2_failed = 2; r.argmax_wrong = 3; r.plain_kl_mean = 1.0; }, false).len(), 3);
+    }
+
+    #[test]
+    fn b5_gate_thresholds_come_from_the_environment_and_ignore_nonsense() {
+        let env = |k: &str| match k {
+            "DSX_SPEC_GATE_KL" => Some("5e-5".to_string()),
+            "DSX_SPEC_GATE_KL_MAX" => Some("-1".to_string()),
+            "DSX_SPEC_GATE_TIE" => Some("abc".to_string()),
+            _ => None,
+        };
+        assert_eq!(SpecGates::parse(env), SpecGates { kl_mean: 5e-5, kl_max: 1e-2, tie: 0.05 });
+    }
 }

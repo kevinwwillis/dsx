@@ -48,11 +48,20 @@ used a 256K context; changing `--ctx` changes available expert-cache memory and 
 | `DSX_PAR_ATTN`, `DSX_FUSE4` | off; `1` enables | parallel attention branch and closing hc_post fusion; below the gain threshold |
 | `DSX_ADAPT_EARLY` | off; `1` enables | earlier cache update; measured worse residency |
 | `DSX_ENGRAM_FP8` | off; `1` enables | convert F16 Engram **projections** to exact FP8 weights at load |
-| `DSX_ENGRAM_PERSIST` | off; `1` enables | persistent lookup-row gather threads; marginal measured gain |
-| `DSX_ENGRAM_PREFETCH` | enabled; `0` disables | prefill gathers every Engram layer's lookup rows for the chunk on a helper thread at chunk start; [receipts](../bench/results/2026-10-26-engram-prefetch/README.md) |
+| `DSX_ENGRAM_PERSIST` | off; `1` enables | persistent lookup-row gather threads; marginal measured gain for one-token steps; needed for the decode half of `DSX_ENGRAM_PREFETCH` |
+| `DSX_ENGRAM_PREFETCH` | enabled; `0` disables | prefill gathers every Engram layer's lookup rows for the chunk on a helper thread at chunk start; [receipts](../bench/results/2026-10-26-engram-prefetch/README.md). Decode, with `DSX_ENGRAM_PERSIST=1`: batched chat steps and verify passes publish their rows to the persistent threads before layer 0, and copies out of the pinned staging buffer are held apart from the next step's rows; [receipts](../bench/results/2026-12-18-engram-step-prefetch/README.md) (host-side only; decode speed not measured yet) |
+| `DSX_ENGRAM_PREFETCH_STEP` | enabled; `0` disables | `0` turns off only the decode half of `DSX_ENGRAM_PREFETCH` (prompt chunks keep theirs): the control arm for a decode A/B |
 | `DSX_T16_WARP_HAD`, `DSX_T16_SPECIALIZED_DQ` | off; `1` enables | exact prefill Hadamard and weight-expansion variants |
 | `DSX_T16_FUSED_POST_GU` | off; `1` enables | combine T16 gate/up post-processing with SwiGLU |
-| `DSX_PREFILL_REUSE_BUFFERS` | off; `1` enables | share prefill query/output/scratch storage; saves ~1.91 GB at 8K |
+| `DSX_INDEXER_BF16` | `auto` (SM80+); `0` disables | BF16 Tensor Core decode indexer scoring with fused block maxima through the candidate layer |
+| `DSX_INDEXER_PARALLEL_TAIL` | enabled; `0` disables | padded WMMA scratch (`stride=36`) and 4-warp parallel tail on BF16 decode indexer (`>= 16,384` keys) |
+| `DSX_INDEXER_COMPACT` | enabled; `0` disables | decode above 16,384 positions scores only the 2,048 kept candidate blocks on layers after the candidate layer |
+| `DSX_INDEXER_VEC` | enabled; `0` disables | aligned `uint2`/`float4` vectorized Q/K loads for dense and compact decode indexers |
+| `DSX_PREFILL_REUSE_BUFFERS` | enabled; `0` disables | share prefill query/output/scratch storage; saves ~956 MB at `--chunk 4096` (~1.91 GB at 8K) |
+| `DSX_PREFILL_INDEXER_BF16` | `auto` | WMMA through the candidate layer |
+| `DSX_PREFILL_FULL` | off | `1` extends WMMA to later index layers |
+| `DSX_PREFILL_PACK` | off | `1` packs eligible tail rows in full mode |
+| `DSX_DECODE_RECLAIM_PREFILL` | enabled; `0` disables | release `PrefillBufs` during decode and lend its VRAM (~2.64 GB at 4K/256K) to chunked main-GPU adaptive experts |
 | `DSX_PREFILL_CPU` | enabled; `0` disables | CPU assistance for short chunks |
 | `DSX_PREFILL_CPU_MAX_N` | 512 | maximum chunk size eligible for CPU assistance |
 | `DSX_ADAPT` | 8 | maximum adaptive expert replacements per token; `0` fixes residency |
@@ -63,6 +72,20 @@ The lookup table and the projection matrices are different weights. Keeping F16 
 The reference hardware has an RTX 3090 on a ~24.6 GB/s x16 host link and another on a ~3.3 GB/s x4 link. The x4
 card keeps a fixed expert set. The main GPU adapts its cache, and the CPU computes its assigned experts from RAM
 while the GPUs work. [Placement](placement.md) explains backing copies, capacities and multi-GPU controls.
+
+### Prefill index scoring
+
+Empty, unset and `auto` enable BF16 WMMA with FP32 accumulation on SM80+
+for 32 heads of width 128 and a 32-byte aligned cache base. Setting
+`DSX_PREFILL_INDEXER_BF16=1` warns on unsupported GPUs or shapes. Both
+BF16 and 68-byte FP4 keys work. Scores can round differently near ties.
+
+For the full path, enable both `DSX_PREFILL_FULL=1` and
+`DSX_PREFILL_PACK=1`. After layer 20, V4.1 Flash can score just the
+retained blocks when every query sees more than 16,384 keys. An unsuitable
+layout or insufficient scratch space falls back to dense scoring.
+`DSX_PREFILL_PACK=0` disables packing alone. Set
+`DSX_PREFILL_INDEXER_BF16=0` for scalar scoring on all layers.
 
 ## Measurement provenance
 

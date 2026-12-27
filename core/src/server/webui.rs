@@ -53,7 +53,7 @@ pub async fn props(State(st): State<Arc<AppState>>) -> Response {
             },
             "prompt": ""
         },
-        "total_slots": 1,
+        "total_slots": c.slots.max(1),
         "model_path": c.model_name,
         "model_alias": c.model_name,
         "role": "model",
@@ -67,9 +67,13 @@ pub async fn props(State(st): State<Arc<AppState>>) -> Response {
     .into_response()
 }
 
-/// llama.cpp's /slots: one slot, busy while a request runs.
+/// llama.cpp's /slots: one entry per conversation served at once, each with the full context. The engine does not
+/// report which slot is busy, so the first `min(pending, slots)` are shown as processing.
 pub async fn slots(State(st): State<Arc<AppState>>) -> Response {
-    axum::Json(json!([{"id": 0, "n_ctx": st.cfg.ctx, "is_processing": st.engine.pending() > 0}])).into_response()
+    let n = st.cfg.slots.max(1);
+    let busy = st.engine.pending();
+    let v: Vec<_> = (0..n).map(|i| json!({"id": i, "n_ctx": st.cfg.ctx, "is_processing": i < busy})).collect();
+    axum::Json(json!(v)).into_response()
 }
 
 /// llama.cpp's built-in server tools are not offered: 403 is how llama-server says "started without --tools".

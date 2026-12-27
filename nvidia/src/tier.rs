@@ -74,6 +74,10 @@ const MOVE_RATIO: f64 = 0.5;
 /// is worth more to an expert the router picks at an immediate rank (station, 3090 + CMP 170HX, --defer-rank 3: tiering
 /// on vs off +1.0 % with unweighted usage, against +10.9 % without deferral)
 pub const DEFERRED_WEIGHT: f64 = 0.25;
+/// weight of every pick on the final flush layer (`l == nl - 1`, `nl > 1`) when `DSX_DEFER` and `DSX_WARM_SCORE`
+/// are active: the last layer cannot defer ranks `>= defer_rank` to a next layer, so all `top_k` picks sit on the
+/// hard flush barrier before the LM head.
+pub const FLUSH_LAYER_WEIGHT: f64 = 2.0;
 pub const PREFETCH_SLOTS: usize = 4;
 pub const MAX_STORES: usize = 9;
 /// one sample (expert kernels and the main GPU's waits, one layer, rotating) per this many decode tokens
@@ -228,6 +232,18 @@ pub fn opt_in(key: &str) -> bool {
     std::env::var(key).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
+/// True by default (`DSX_WARM_SCORE=0` disables for clean A/B): seeds `CpuWorker::score` from the blended
+/// learned (`.tier.json`) + prior distribution at startup (even when `--rank` is omitted) and weights all
+/// picks on the un-deferrable final flush layer (`l == nl - 1`) at `FLUSH_LAYER_WEIGHT` (2.0x) under `DSX_DEFER`.
+pub fn warm_score_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| warm_score_enabled_for(std::env::var_os("DSX_WARM_SCORE").as_deref()))
+}
+
+fn warm_score_enabled_for(v: Option<&std::ffi::OsStr>) -> bool {
+    v.is_none_or(|v| !matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+}
+
 /// What a start places from: the state where it is written now, else where an earlier start (with other permissions)
 /// left it, else nothing learned. With tiering off, nothing learned whatever is on disk.
 pub fn load_for_start(on: bool, state: Option<(&Path, &str)>, candidates: &[PathBuf], nl: usize, ne: usize) -> Saved {
@@ -288,13 +304,28 @@ impl Tier {
     /// A decode pass's picks for one layer (all experts, GPU-resident ones included), in router rank order per token
     /// (`top_k` per token). With `defer = Some(r)` the picks at rank r or lower are also counted as deferred: a CPU
     /// computes them one layer late and the main GPU does not wait, so they weigh less in placement (`DEFERRED_WEIGHT`).
+    /// Under `DSX_WARM_SCORE` (default on), the final flush layer (`l + 1 == nl`, `nl > 1`) cannot defer ranks `>= r`,
+    /// so none of its picks are discounted as deferred.
     #[inline]
     pub fn note_picks(&self, l: usize, sel: &[i32], top_k: usize, defer: Option<usize>) {
+        self.note_picks_with(l, sel, top_k, defer, warm_score_enabled());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_count(&self, l: usize, e: usize) -> u32 {
+        self.deferred[l * self.ne + e].load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn note_picks_with(&self, l: usize, sel: &[i32], top_k: usize, defer: Option<usize>, warm_score: bool) {
+        let eff_defer = if warm_score && self.nl > 1 && l + 1 == self.nl { None } else { defer };
         let base = l * self.ne;
+        let stride = top_k.max(1);
         for (i, &e) in sel.iter().enumerate() {
             if let Some(c) = self.picks.get(base + e as usize) {
                 c.store(c.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
-                if defer.is_some_and(|r| i % top_k.max(1) >= r) {
+                // Strictly per-(row, slot_j) deferral (matches `handoff::is_deferred_rank`).
+                if eff_defer.is_some_and(|r| i % stride >= r) {
                     let d = &self.deferred[base + e as usize];
                     d.store(d.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
                 }
@@ -458,7 +489,19 @@ impl Tier {
     }
 
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+    }
+
+    /// Permanently stop the background planner and poison its prefetch slots after a fatal swap/DMA error.
+    pub fn poison(&self) {
+        if let Some(pf) = self.prefetch.get() {
+            pf.poison();
+        }
+        self.stop.store(true, Ordering::Release);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
     }
 
     /// Run `bg` on its own thread until the returned handle is dropped.
@@ -518,6 +561,7 @@ const SLOT_FREE: u8 = 0;
 const SLOT_FILLING: u8 = 1;
 const SLOT_READY: u8 = 2;
 const SLOT_BUSY: u8 = 3;
+const SLOT_QUARANTINED: u8 = 4;
 
 /// Pinned slots the background thread fills with the next experts to move; the engine copies from them to a GPU and
 /// releases a slot once that copy completed. At most `PREFETCH_SLOTS` experts are in transit.
@@ -525,6 +569,8 @@ pub struct Prefetch {
     base: usize,
     cap: usize,
     state: Vec<AtomicU8>,
+    /// Set permanently after a fatal swap/DMA error so no new slot can be claimed or taken.
+    poisoned: AtomicBool,
     /// the move and the byte lengths of its expert(s): `new`, then `victim` for an exchange
     mv: Vec<Mutex<Option<(Move, [u32; 3], [u32; 3])>>>,
 }
@@ -532,11 +578,46 @@ pub struct Prefetch {
 impl Prefetch {
     /// `base`: page-locked host memory of `n * cap` bytes that outlives the process's use of it; `cap` holds two experts.
     pub fn new(base: *mut u8, cap: usize, n: usize) -> Prefetch {
-        Prefetch { base: base as usize, cap, state: (0..n).map(|_| AtomicU8::new(SLOT_FREE)).collect(), mv: (0..n).map(|_| Mutex::new(None)).collect() }
+        Prefetch {
+            base: base as usize,
+            cap,
+            state: (0..n).map(|_| AtomicU8::new(SLOT_FREE)).collect(),
+            poisoned: AtomicBool::new(false),
+            mv: (0..n).map(|_| Mutex::new(None)).collect(),
+        }
+    }
+
+    pub fn poison(&self) {
+        self.poisoned.store(true, Ordering::Release);
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    pub fn is_quarantined(&self, i: usize) -> bool {
+        self.state.get(i).is_some_and(|s| s.load(Ordering::Acquire) == SLOT_QUARANTINED)
+    }
+
+    /// Permanently quarantine a pinned prefetch slot whose DMA source memory may still be read by
+    /// the GPU after a failed side-stream sync or post-eviction error. Quarantined slots are never
+    /// returned to `SLOT_FREE`, preventing the background planner from overwriting active DMA memory.
+    pub fn quarantine(&self, i: usize) {
+        if let Some(s) = self.state.get(i) {
+            s.store(SLOT_QUARANTINED, Ordering::Release);
+        }
     }
 
     fn claim(&self) -> Option<usize> {
+        if self.is_poisoned() {
+            return None;
+        }
         (0..self.state.len()).find(|&i| self.state[i].compare_exchange(SLOT_FREE, SLOT_FILLING, Ordering::AcqRel, Ordering::Relaxed).is_ok())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn claim_for_test(&self) -> Option<usize> {
+        self.claim()
     }
 
     /// Copy one expert into a claimed slot at byte `off`; its lengths, or None when it does not fit.
@@ -562,7 +643,7 @@ impl Prefetch {
 
     /// Copy the expert (and, for an exchange, the victim) into a claimed slot and publish the move.
     #[cfg(test)]
-    fn fill(&self, i: usize, mv: Move, parts: [&[u8]; 3], victim: Option<[&[u8]; 3]>) -> bool {
+    pub(crate) fn fill(&self, i: usize, mv: Move, parts: [&[u8]; 3], victim: Option<[&[u8]; 3]>) -> bool {
         let Some(lens) = self.put(i, 0, parts) else {
             self.unclaim(i);
             return false;
@@ -581,12 +662,15 @@ impl Prefetch {
     }
 
     fn unclaim(&self, i: usize) {
-        self.state[i].store(SLOT_FREE, Ordering::Release);
+        let _ = self.state[i].compare_exchange(SLOT_FILLING, SLOT_FREE, Ordering::AcqRel, Ordering::Relaxed);
     }
 
     /// The engine takes the next ready move (the slot stays in use until `release`). Arena moves wait for a pause
     /// (`idle`): they need the arena unused.
     pub fn take(&self, idle: bool) -> Option<(usize, Move)> {
+        if self.is_poisoned() {
+            return None;
+        }
         for i in 0..self.state.len() {
             if self.state[i].load(Ordering::Acquire) != SLOT_READY {
                 continue;
@@ -623,8 +707,11 @@ impl Prefetch {
     }
 
     pub fn release(&self, i: usize) {
+        if self.state[i].load(Ordering::Acquire) == SLOT_QUARANTINED {
+            return;
+        }
         *self.mv[i].lock().unwrap() = None;
-        self.state[i].store(SLOT_FREE, Ordering::Release);
+        let _ = self.state[i].compare_exchange(SLOT_BUSY, SLOT_FREE, Ordering::AcqRel, Ordering::Relaxed);
     }
 
     /// Moves planned or in transit (both experts of each are off limits for new plans).
@@ -901,15 +988,28 @@ impl Learned {
     /// Add new picks (delta of the monotonic counters) after decaying by the tokens they represent. `deferred` (same
     /// length or empty) holds how many of those picks were at a deferred rank; they count `DEFERRED_WEIGHT` each.
     pub fn fold(&mut self, delta: &[u32], deferred: &[u32], top_k: usize, nl: usize) {
+        self.fold_with_flush(delta, deferred, top_k, nl, 1.0);
+    }
+
+    /// Like `fold`, with an explicit `flush_weight` applied to all picks on the final flush layer (`l == nl - 1`,
+    /// `nl > 1`) when `flush_weight != 1.0` (never discounting that layer by `DEFERRED_WEIGHT`).
+    pub fn fold_with_flush(&mut self, delta: &[u32], deferred: &[u32], top_k: usize, nl: usize, flush_weight: f64) {
         let total: u64 = delta.iter().map(|&d| d as u64).sum();
         if total == 0 {
             return;
         }
         let tokens = total as f64 / (top_k.max(1) * nl.max(1)) as f64;
         let f = 0.5f64.powf(tokens / HALF_LIFE_TOKENS);
+        let ne = if nl > 0 { self.score.len() / nl } else { 0 };
+        let flush_start = if nl > 1 && flush_weight != 1.0 { (nl - 1) * ne } else { usize::MAX };
         for (i, (s, &d)) in self.score.iter_mut().zip(delta).enumerate() {
             let late = deferred.get(i).copied().unwrap_or(0).min(d) as f64;
-            *s = *s * f + (d as f64 - late) + late * DEFERRED_WEIGHT;
+            let add = if i >= flush_start {
+                d as f64 * flush_weight
+            } else {
+                (d as f64 - late) + late * DEFERRED_WEIGHT
+            };
+            *s = *s * f + add;
         }
         self.tokens += tokens;
     }
@@ -1035,9 +1135,18 @@ fn writable(d: &Path) -> bool {
     ok
 }
 
-/// `<model dir>/<name>.tier.json` when that directory is writable, else the same name in the state directory.
+/// `DSX_STATE_DIR`, when set (and writable), keeps the model's folder untouched.
+fn explicit_state_dir() -> Option<PathBuf> {
+    std::env::var_os("DSX_STATE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).filter(|d| std::fs::create_dir_all(d).is_ok() && writable(d))
+}
+
+/// `$DSX_STATE_DIR/<name>.tier.json` when DSX_STATE_DIR is set; else `<model dir>/<name>.tier.json` when that
+/// directory is writable, else the same name in the state directory.
 pub fn state_path(paths: &[PathBuf]) -> PathBuf {
     let name = format!("{}.tier.json", state_name(paths));
+    if let Some(d) = explicit_state_dir() {
+        return d.join(name);
+    }
     match paths.first().and_then(|p| p.parent()).filter(|d| writable(d)) {
         Some(d) => d.join(name),
         None => state_dir().join(name),
@@ -1046,7 +1155,11 @@ pub fn state_path(paths: &[PathBuf]) -> PathBuf {
 
 /// Every place the state of this model may be in (the model's directory was or was not writable at earlier starts).
 pub fn state_candidates(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let dirs: Vec<PathBuf> = paths.first().and_then(|p| p.parent()).map(|d| d.to_path_buf()).into_iter().chain(state_dirs()).collect();
+    // an explicit DSX_STATE_DIR first (where this start writes), then the model's directory and the fallbacks
+    let explicit = std::env::var_os("DSX_STATE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let mut dirs: Vec<PathBuf> = explicit.into_iter().chain(paths.first().and_then(|p| p.parent()).map(|d| d.to_path_buf())).chain(state_dirs()).collect();
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| seen.insert(d.clone()));
     [state_name(paths), base_state_name(paths)]
         .iter()
         .flat_map(|n| dirs.iter().map(move |d| d.join(format!("{n}.tier.json"))))
@@ -1163,6 +1276,62 @@ pub fn blend_rank(base: &[(usize, usize, u64)], learned: &Learned, nl: usize, ne
         score(j).total_cmp(&score(i)).then(pos.get(x).unwrap_or(&usize::MAX).cmp(pos.get(y).unwrap_or(&usize::MAX)))
     });
     keys
+}
+
+/// Seed initial `CpuWorker::score` values from the blended learned (`.tier.json`) and calibration prior (`--rank`)
+/// distributions, scaled to the steady-state EMA magnitude (`expected_inc_per_token / (1 - decay)`).
+/// When `--rank` is omitted (`base` is empty) and `.tier.json` has learned usage, seeds 100% from `learned`
+/// instead of leaving `w.score` cold at `0.0`.
+pub fn warm_seed_scores(
+    base: &[(usize, usize, u64)],
+    learned: &Learned,
+    nl: usize,
+    ne: usize,
+    expected_inc_per_token: f64,
+    decay: f32,
+) -> Vec<f32> {
+    let n = nl * ne;
+    let mut out = vec![0.0f32; n];
+    if n == 0 || expected_inc_per_token <= 0.0 {
+        return out;
+    }
+    let mut cnt = vec![0.0f64; n];
+    for &(l, e, c) in base {
+        if l < nl && e < ne {
+            cnt[l * ne + e] += c as f64;
+        }
+    }
+    let bsum: f64 = cnt.iter().sum();
+    let lsum: f64 = if learned.tokens > 0.0 {
+        learned.score.iter().take(n).copied().sum()
+    } else {
+        0.0
+    };
+    let one_minus_d = (1.0 - decay as f64).max(1e-6);
+    let scale = expected_inc_per_token / one_minus_d;
+    match (bsum > 0.0, lsum > 0.0) {
+        (true, true) => {
+            let a = learned.alpha();
+            for i in 0..n {
+                let lsc = learned.score.get(i).copied().unwrap_or(0.0);
+                let p = (1.0 - a) * (cnt[i] / bsum) + a * (lsc / lsum);
+                out[i] = (p * scale) as f32;
+            }
+        }
+        (false, true) => {
+            for i in 0..n {
+                let lsc = learned.score.get(i).copied().unwrap_or(0.0);
+                out[i] = ((lsc / lsum) * scale) as f32;
+            }
+        }
+        (true, false) => {
+            for i in 0..n {
+                out[i] = ((cnt[i] / bsum) * scale) as f32;
+            }
+        }
+        (false, false) => {}
+    }
+    out
 }
 
 // ------------------------------------------------------------------------------------------------ storage facts
@@ -1619,8 +1788,14 @@ impl Background {
 
     /// Plan and prefetch run-time moves into free slots. Returns the number planned.
     pub fn prefetch_moves(&self, m: &dyn ExpertBytes) -> usize {
+        if self.tier.is_stopped() {
+            return 0;
+        }
         let (Some(pf), Some(stores), Some(key)) = (self.tier.prefetch.get(), self.tier.stores.get(), self.tier.key.get()) else { return 0 };
-        let free = pf.state.iter().filter(|s| s.load(Ordering::Relaxed) == SLOT_FREE).count();
+        if pf.is_poisoned() {
+            return 0;
+        }
+        let free = pf.state.iter().filter(|s| s.load(Ordering::Acquire) == SLOT_FREE).count();
         if free == 0 {
             return 0;
         }
@@ -1654,6 +1829,9 @@ impl Background {
         }
         let mut n = 0;
         for mv in moves {
+            if self.tier.is_stopped() || pf.is_poisoned() {
+                break;
+            }
             let Some(i) = pf.claim() else { break };
             // the bytes come from RAM when it holds them (arena), else the SSD buffer, else the file: a move into the
             // arena is the only one that has to read the file side
@@ -1748,6 +1926,12 @@ impl Background {
     /// cache and extend the SSD buffer; every 2 min save (busy or not), every 10 min log the figures. Ends, with a
     /// last save, when the tier is stopped (the model is dropped).
     pub fn run(mut self, m: &'static dyn ExpertBytes) {
+        // the spawning engine thread is pinned to the GPU-issue CPU, and this thread would inherit that: keep it off
+        // the two spinning threads' CPUs
+        let cpus = crate::cpu::pool::background_cpus();
+        if !crate::cpu::pool::pin_to_set(&cpus) {
+            eprintln!("tier: could not move the background thread to cpus {cpus:?}");
+        }
         let mut last = self.tier.snapshot_picks();
         let mut last_d = self.tier.snapshot_deferred();
         let mut st = Stats::default();
@@ -1755,8 +1939,11 @@ impl Background {
         let (mut last_save, mut last_fold, mut last_report) = (std::time::Instant::now(), std::time::Instant::now(), std::time::Instant::now());
         let mut last_rewarm = std::time::Instant::now();
         let mut dirty = false;
-        while !self.tier.stop.load(Ordering::Relaxed) {
+        while !self.tier.stop.load(Ordering::Acquire) {
             std::thread::sleep(std::time::Duration::from_millis(TICK_MS));
+            if self.tier.stop.load(Ordering::Acquire) {
+                break;
+            }
             if last_fold.elapsed().as_secs() >= FOLD_EVERY_SECS {
                 last_fold = std::time::Instant::now();
                 let now = self.tier.snapshot_picks();
@@ -1766,7 +1953,8 @@ impl Background {
                 let delta_d: Vec<u32> = now_d.iter().zip(&last_d).map(|(a, b)| a.wrapping_sub(*b)).collect();
                 last_d = now_d;
                 if delta.iter().any(|&d| d > 0) {
-                    self.saved.learned.fold(&delta, &delta_d, self.top_k, self.tier.nl);
+                    let flush_w = if warm_score_enabled() && deferral_on() && self.tier.nl > 1 { FLUSH_LAYER_WEIGHT } else { 1.0 };
+                    self.saved.learned.fold_with_flush(&delta, &delta_d, self.top_k, self.tier.nl, flush_w);
                     dirty = true;
                 }
             }
@@ -2337,5 +2525,156 @@ mod tests {
         let j = bg.stats_json(&st);
         assert!(j["share_from_file"].is_number());
         assert_eq!(j["experts_on_gpus"], 1);
+    }
+
+    #[test]
+    fn warm_score_flag_defaults_on_and_honors_disable() {
+        use std::ffi::OsStr;
+        assert!(warm_score_enabled_for(None));
+        assert!(warm_score_enabled_for(Some(OsStr::new("1"))));
+        assert!(warm_score_enabled_for(Some(OsStr::new("true"))));
+        assert!(!warm_score_enabled_for(Some(OsStr::new("0"))));
+        assert!(!warm_score_enabled_for(Some(OsStr::new("false"))));
+        assert!(!warm_score_enabled_for(Some(OsStr::new("OFF"))));
+        assert!(!warm_score_enabled_for(Some(OsStr::new("no"))));
+    }
+
+    #[test]
+    fn warm_seed_scores_blends_learned_and_prior_and_handles_missing_rank() {
+        let (nl, ne) = (2, 4);
+        let decay = 0.97f32;
+        let expected_inc = 12.0f64; // e.g., 2 layers * top_k=6
+        let expected_sum = (expected_inc / (1.0 - decay as f64)) as f32;
+
+        // 1. --rank omitted (empty prior) + .tier.json learned scores -> seeds 100% from learned (no cold 0.0)
+        let mut learned = Learned::new(nl * ne);
+        learned.tokens = 10_000.0;
+        learned.score = vec![10.0, 30.0, 0.0, 0.0, 20.0, 40.0, 0.0, 0.0];
+        let s = warm_seed_scores(&[], &learned, nl, ne, expected_inc, decay);
+        let sum: f32 = s.iter().sum();
+        assert!((sum - expected_sum).abs() < 1e-2, "sum {sum} vs {expected_sum}");
+        assert!((s[5] / s[0] - 4.0).abs() < 1e-4);
+        assert_eq!(s[2], 0.0);
+
+        // 2. Both prior and learned -> (1 - alpha) * prior + alpha * learned
+        let prior = vec![(0, 0, 50u64), (0, 2, 50u64)]; // 50/50 on (0,0) and (0,2)
+        learned.tokens = ALPHA_FULL_TOKENS; // alpha = ALPHA_MAX = 0.8
+        let s2 = warm_seed_scores(&prior, &learned, nl, ne, expected_inc, decay);
+        let sum2: f32 = s2.iter().sum();
+        assert!((sum2 - expected_sum).abs() < 1e-2, "sum2 {sum2} vs {expected_sum}");
+        // (0,0): 0.2 * 0.5 + 0.8 * 0.1 = 0.18
+        // (0,2): 0.2 * 0.5 + 0.8 * 0.0 = 0.10
+        // (1,1): 0.2 * 0.0 + 0.8 * 0.4 = 0.32
+        assert!((s2[0] / sum2 - 0.18).abs() < 1e-4);
+        assert!((s2[2] / sum2 - 0.10).abs() < 1e-4);
+        assert!((s2[5] / sum2 - 0.32).abs() < 1e-4);
+
+        // 3. Only prior (learned.tokens == 0) -> seeds from prior
+        let empty = Learned::new(nl * ne);
+        let s3 = warm_seed_scores(&prior, &empty, nl, ne, expected_inc, decay);
+        assert!((s3[0] - expected_sum * 0.5).abs() < 1e-2);
+        assert!((s3[2] - expected_sum * 0.5).abs() < 1e-2);
+        assert_eq!(s3[5], 0.0);
+
+        // 4. Both empty -> all zeros
+        let s4 = warm_seed_scores(&[], &empty, nl, ne, expected_inc, decay);
+        assert!(s4.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn flush_layer_is_not_deferred_and_weighted_2x() {
+        let (nl, ne) = (40, 8);
+        let t_on = Tier::new(nl, ne);
+        let t_off = Tier::new(nl, ne);
+        // Layer 0 (normal) and layer 39 (final flush layer), top_k = 6, defer_rank = 3
+        let sel = [0, 1, 2, 3, 4, 5];
+        t_on.note_picks_with(0, &sel, 6, Some(3), true);
+        t_on.note_picks_with(39, &sel, 6, Some(3), true);
+        t_off.note_picks_with(0, &sel, 6, Some(3), false);
+        t_off.note_picks_with(39, &sel, 6, Some(3), false);
+
+        // Layer 0: ranks 3..5 marked deferred in both modes
+        let d_on = t_on.snapshot_deferred();
+        let d_off = t_off.snapshot_deferred();
+        assert_eq!(&d_on[0..6], &[0, 0, 0, 1, 1, 1]);
+        assert_eq!(&d_off[0..6], &[0, 0, 0, 1, 1, 1]);
+        // Layer 39: warm_score=true marks ZERO picks deferred; warm_score=false marks ranks 3..5 deferred
+        assert_eq!(&d_on[39 * ne..39 * ne + 6], &[0, 0, 0, 0, 0, 0]);
+        assert_eq!(&d_off[39 * ne..39 * ne + 6], &[0, 0, 0, 1, 1, 1]);
+
+        // Fold with flush_weight = FLUSH_LAYER_WEIGHT (2.0) vs legacy 1.0
+        let mut l_on = Learned::new(nl * ne);
+        l_on.fold_with_flush(&t_on.snapshot_picks(), &d_on, 6, nl, FLUSH_LAYER_WEIGHT);
+        assert_eq!(l_on.score[0], 1.0); // layer 0 immediate
+        assert_eq!(l_on.score[3], DEFERRED_WEIGHT); // layer 0 deferred
+        for r in 0..6 {
+            assert_eq!(l_on.score[39 * ne + r], FLUSH_LAYER_WEIGHT, "layer 39 rank {r}");
+        }
+
+        let mut l_off = Learned::new(nl * ne);
+        l_off.fold_with_flush(&t_off.snapshot_picks(), &d_off, 6, nl, 1.0);
+        assert_eq!(l_off.score[39 * ne + 0], 1.0);
+        assert_eq!(l_off.score[39 * ne + 3], DEFERRED_WEIGHT);
+    }
+
+    #[test]
+    fn prefetch_quarantine_and_tier_poison_block_reuse_and_planning() {
+        let tier: &'static Tier = Box::leak(Box::new(Tier::new(1, 4)));
+        let mut mem = vec![0xAAu8; 2 * 512];
+        let pf = Prefetch::new(mem.as_mut_ptr(), 512, 2);
+        let mv = Move { new: (0, 2), store: 0, victim: (0, 0), from: None };
+        let s0 = pf.claim().unwrap();
+        assert!(pf.fill(s0, mv, [&[1u8; 16], &[2u8; 16], &[3u8; 16]], None));
+        let (taken, got) = pf.take(false).unwrap();
+        assert_eq!((taken, got), (s0, mv));
+
+        // Quarantining a busy slot prevents `release()` from returning it to SLOT_FREE and prevents
+        // `claim()` from ever handing that pinned buffer back out to the background planner.
+        pf.quarantine(taken);
+        assert!(pf.is_quarantined(taken));
+        pf.release(taken);
+        assert!(pf.is_quarantined(taken), "release must never un-quarantine a quarantined slot");
+
+        // The second slot is still claimable until the tier/prefetch is poisoned.
+        let s1 = pf.claim().unwrap();
+        assert_ne!(s1, taken);
+        pf.unclaim(s1);
+        assert_eq!(pf.claim().unwrap(), s1);
+        pf.unclaim(s1);
+
+        // Attach prefetch + stores + scores and poison `tier`: `prefetch_moves()` must immediately
+        // stop claiming any slots and `tier.is_stopped()` / `pf.is_poisoned()` must both be true.
+        tier.set_prefetch(pf);
+        tier.set_stores(vec![StoreInfo { uuid: "GPU-x".into(), name: "X".into(), link_gbs: 24.0, tier_swaps: true, swaps: true }]);
+        tier.set_keys(vec![1; 4]);
+        tier.set_loc(0, 0, LOC_GPU);
+        tier.set_loc(0, 1, LOC_GPU);
+        tier.set_loc(0, 2, LOC_ARENA);
+        tier.set_loc(0, 3, LOC_ARENA);
+        tier.set_in_arena(0, 0, true);
+        tier.set_in_arena(0, 1, true);
+        tier.set_in_arena(0, 2, true);
+        tier.set_in_arena(0, 3, true);
+        let mut saved = Saved::new(4);
+        saved.learned.score = vec![1.0, 1.0, 100.0, 90.0];
+        let bg = Background {
+            tier,
+            state: std::env::temp_dir().join("tier-poison-test.json"),
+            id: "poison-test".into(),
+            files: vec![],
+            top_k: 2,
+            saved,
+            model_disk: None,
+            model_read_mb_s: None,
+            slow_media: false,
+            warm: false,
+        };
+        tier.poison();
+        assert!(tier.is_stopped());
+        assert!(tier.prefetch().unwrap().is_poisoned());
+        assert!(tier.prefetch().unwrap().claim().is_none());
+        assert!(tier.prefetch().unwrap().take(true).is_none());
+        let fake = Fake((0..4).map(|i| vec![i as u8 + 1; 64]).collect());
+        assert_eq!(bg.prefetch_moves(&fake), 0, "poisoned tier planner must not prefetch or claim slots");
     }
 }

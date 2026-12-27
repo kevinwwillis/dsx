@@ -1,0 +1,18 @@
+us: median / p90 / max
+  one row, page fault, after 25 ms idle                         467    498    540
+  one row, page fault, right after another                       82     90    155
+  one row, cached                                                 0      0      0
+  one row, page fault, 0 ms after the last read                  86    108    196
+  one row, page fault, 1 ms after the last read                  85    101    879
+  one row, page fault, 3 ms after the last read                  86    107   1000
+  one row, page fault, 10 ms after the last read                151    161    182
+  one row, page fault, 25 ms after the last read                463    500    579
+  one row, page fault, 100 ms after the last read               500    538    547
+  one row, page fault, 25 ms after the last read (spinning)     487    541   3073
+  24 rows on one thread: read-ahead requests (WILLNEED)         196    241    254
+  24 rows on one thread: then reading them all                  385    438    461
+  24 rows on one thread: total                                  587    626    663
+  96 rows on one thread: read-ahead requests (WILLNEED)         603    698    735
+  96 rows on one thread: then reading them all                  237    272    295
+  96 rows on one thread: total                                  839    951   1012
+  parked thread on cpu 21: unpark to running                      9     13     49
